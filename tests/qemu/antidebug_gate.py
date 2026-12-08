@@ -29,8 +29,15 @@ from targets_gate import ROOT, check, field
 def boot(append, accel, initrd=None):
     args = tg.qemu_args(initrd, append + " selftest exit", "512M") + accel
     args += ["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "stdio", "-serial", "null", "-serial", "null"]
-    r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=900)
-    return r.stdout.decode(errors="replace").replace("\r", "")
+    try:
+        text = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                              timeout=900).stdout
+    except subprocess.TimeoutExpired as e:
+        text = e.stdout or b""
+        print("  timed out; its last lines:", flush=True)
+        for line in text.decode(errors="replace").splitlines()[-12:]:
+            print("    " + line, flush=True)
+    return text.decode(errors="replace").replace("\r", "")
 
 
 def gate_probe(name, accel):

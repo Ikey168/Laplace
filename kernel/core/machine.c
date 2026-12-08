@@ -94,7 +94,8 @@ static uint64_t       g_bp_rip;
  * flag, int1), and the machine stopped for a debugger before that became the
  * entry it was: it is the next thing to happen. */
 static bool           g_owed_trap;
-static bool           g_user_tf;         /* the program's own trap flag, while ours is set too */
+static bool           g_user_tf;         /* the program's own trap flag */
+static bool           g_our_tf;          /* the one in the CPU is ours, theirs or not */
 static uint64_t       g_step_from;       /* the instruction a single step runs */
 static uint32_t       g_over_pid;
 static uint64_t       g_over_rip;
@@ -340,6 +341,7 @@ static void step_over(trap_frame_t* f) {
         return;
     }
     f->rflags |= RFLAGS_TF;
+    g_our_tf = true;
     g_stepping_over = true;
 }
 
@@ -399,7 +401,8 @@ static trap_frame_t* frame_slot(void) {
 /* Load the current process's registers into `f` and its address space. */
 static void load_current(trap_frame_t* f) {
     ctx_to_frame(&g_cur->context, f);
-    g_user_tf = (f->rflags & RFLAGS_TF) != 0;      /* before we set ours */
+    g_user_tf = (f->rflags & RFLAGS_TF) != 0;
+    g_our_tf = false;
     g_step_from = f->rip;
     fpu_switch_to(g_cur);
     if (g_seg_owner != g_cur) machine_load_segment_bases(g_cur);
@@ -416,7 +419,10 @@ static void load_current(trap_frame_t* f) {
         if (f->rip == g_over_rip && !armed_here) step_over(f);
         g_over_pid = 0;
     }
-    if (g_stepping || g_pm_stepping || ptrace_stepping(g_cur)) f->rflags |= RFLAGS_TF;
+    if (g_stepping || g_pm_stepping || ptrace_stepping(g_cur)) {
+        f->rflags |= RFLAGS_TF;
+        g_our_tf = true;
+    }
 }
 
 /* Inside machine_enter: machine_exit returns to the monitor stack. */
@@ -1322,6 +1328,7 @@ static void kernel_trap(trap_frame_t* f) {
 static void save_segment_state(const trap_frame_t* f) {
     ctx_from_frame(&g_cur->context, f);
     g_cur->context.rflags &= ~(RFLAGS_TF | RFLAGS_RF);
+    if (g_user_tf) g_cur->context.rflags |= RFLAGS_TF;      /* the program's stays */
 }
 
 /* Is this #DB the program's own, an entry in the recording too? A step for its
@@ -1332,7 +1339,7 @@ static bool program_trap(const trap_frame_t* f, uint64_t dr6) {
     if (!(dr6 & 0x400F)) return uaccess_read(g_cur->address_space, f->rip - 1, &op, 1) && op == 0xF1;
     if (!(dr6 & (1ULL << 14))) return false;
     if (ptrace_stepping(g_cur)) return true;
-    if (!g_stepping && !g_pm_stepping && !g_stepping_over) return true;
+    if (!g_our_tf) return true;
     bool own = g_user_tf;
     uint64_t flags = 0;
     uaccess_read(g_cur->address_space, g_step_from, &op, 1);
@@ -1446,8 +1453,9 @@ target_check:
         }
     }
     if (skip) step_over(f);
-    if (g_stepping || g_pm_stepping || g_stepping_over) f->rflags |= RFLAGS_TF;
-    else if (!g_user_tf) f->rflags &= ~RFLAGS_TF;
+    g_our_tf = g_stepping || g_pm_stepping || g_stepping_over;
+    if (g_our_tf || g_user_tf) f->rflags |= RFLAGS_TF;
+    else f->rflags &= ~RFLAGS_TF;
     return DB_RESUME;
 }
 
@@ -1497,11 +1505,15 @@ void trap_dispatch(trap_frame_t* f) {
          * delivers a second one at the first instruction of the handler for
          * the first. DR6 already holds both causes for that handler, so return
          * without touching it. */
-        if (f->vector == VEC_DEBUG) return;
+        if (f->vector == VEC_DEBUG) {
+            cpu_int1_probe_trap(f);
+            return;
+        }
         if (cpu_msr_probe_recover(f)) return;
         kernel_trap(f);
     }
 
+    if (!g_our_tf) g_user_tf = (f->rflags & RFLAGS_TF) != 0;
     bool preempted = irq_at_point;
     bool handled = false;
     if (f->vector == VEC_PAGE_FAULT && (f->error & 0x3) == 0x3) {
@@ -1525,6 +1537,10 @@ void trap_dispatch(trap_frame_t* f) {
         }
         preempted = true;
     }
+    if (f->vector == VEC_DEBUG && cpu_int1_stays() && !(read_dr6() & 0x400F)) {
+        uint8_t op = 0;
+        if (uaccess_read(g_cur->address_space, f->rip, &op, 1) && op == 0xF1) f->rip++;
+    }
     if (f->vector == VEC_DEBUG && g_mode == MACHINE_REPLAY) {
         on_debug_t d = on_debug(f);
         if (d == DB_RESUME) return;
@@ -1536,8 +1552,7 @@ void trap_dispatch(trap_frame_t* f) {
     const process_t* before = g_cur;
     g_emulated = EMUL_NONE;
     g_waited = false;
-    ctx_from_frame(&g_cur->context, f);
-    g_cur->context.rflags &= ~(RFLAGS_TF | RFLAGS_RF);
+    save_segment_state(f);
     if (vector == VEC_LINUX_SYSCALL && (g_stepping || g_stepping_over || g_pm_stepping || ptrace_stepping(g_cur))) {
         /* SYSCALL saved RFLAGS in r11, with the trap flag a debugger's or
          * a preemption point's single step set: not the program's. */

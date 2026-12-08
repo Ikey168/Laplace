@@ -379,7 +379,7 @@ static void traps(void) {
     sigaction(SIGTRAP, &sa, &old);
     int seen[3];
     g_traps = 0;
-    for (int i = 0; i < 50; i++) {
+    for (int i = 0; i < 2000; i++) {
         __asm__ volatile("lea -128(%%rsp), %%rsp; pushfq; orq $0x100, (%%rsp); popfq; nop; nop; lea 128(%%rsp), %%rsp" : : : "cc", "memory");
     }
     seen[0] = g_traps;
@@ -388,7 +388,7 @@ static void traps(void) {
     __asm__ volatile("int3");
     seen[2] = g_traps;
     sigaction(SIGTRAP, &old, 0);
-    check("traps: the trap flag, int1, and int3 reach the program's handler", seen[0] == 50 && seen[1] == 51 && seen[2] == 52);
+    check("traps: the trap flag, int1, and int3 reach the program's handler", seen[0] == 2000 && seen[1] == 2001 && seen[2] == 2002);
     struct sigaction lost = { .sa_sigaction = off_the_map, .sa_flags = SA_SIGINFO }, segv = { .sa_sigaction = on_sig, .sa_flags = SA_SIGINFO };
     sigaction(SIGUSR1, &lost, 0);
     sigaction(SIGSEGV, &segv, &old);

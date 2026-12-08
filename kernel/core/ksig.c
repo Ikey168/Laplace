@@ -343,7 +343,7 @@ static bool build_frame(process_t* p, uint32_t sig) {
     c->rsi = frame + FRAME_INFO;
     c->rdx = frame + FRAME_UC;
     c->rax = 0;
-    c->rflags &= ~0x400ULL;                             /* DF */
+    c->rflags &= ~0x500ULL;                             /* DF, TF */
     uint64_t mask = s->in_suspend ? s->saved_mask : s->blocked;
     mask |= a->mask;
     if (!(a->flags & SA_NODEFER)) mask |= BIT(sig);

@@ -20,7 +20,9 @@
   named or not, or with no file. Futexes work in it.
 - `ptrace`: one process traces another (see `include/core/ptrace.h`).
   `process_vm_readv`, `process_vm_writev`, `/proc/PID/mem`.
-- A program's own trap flag and `int1` replay. A replay swallowed the trap.
+- A program's own trap flag and `int1` replay. A replay swallowed the trap, and a
+  program preempted while its trap flag was set lost it. Under KVM on AMD CPUs
+  `int1` trapped forever.
 - Go programs run: `eventfd`, edge-triggered `epoll`, `epoll` entries that go
   with their file, `prctl`, `waitid`, `clone` as Go and `posix_spawn` call it,
   `SA_RESTART`, and calls that go on after a signal nobody handles.

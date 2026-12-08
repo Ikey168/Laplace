@@ -158,6 +158,25 @@ bool cpu_wrmsr_safe(uint32_t msr, uint64_t value) {
     return !g_msr_faulted;
 }
 
+static volatile bool g_int1_probing;
+static bool          g_int1_stays;
+
+void cpu_probe_int1(void) {
+    g_int1_probing = true;
+    __asm__ volatile(".byte 0xF1" : : : "memory");
+    g_int1_probing = false;
+}
+
+bool cpu_int1_probe_trap(trap_frame_t* f) {
+    if (!g_int1_probing) return false;
+    g_int1_probing = false;
+    g_int1_stays = *(const uint8_t*)f->rip == 0xF1;
+    if (g_int1_stays) f->rip++;
+    return true;
+}
+
+bool cpu_int1_stays(void) { return g_int1_stays; }
+
 /* ---- CPUID as user programs see it (#241) ---- */
 
 #define MSR_PLATFORM_INFO          0xCE

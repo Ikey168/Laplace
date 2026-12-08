@@ -126,6 +126,12 @@ bool cpu_rdmsr_safe(uint32_t msr, uint64_t* out);
 bool cpu_wrmsr_safe(uint32_t msr, uint64_t value);
 /* trap_dispatch: a kernel-mode #GP raised by a probe above. Skips the faulting
  * instruction and returns true; false when no probe is active. */
+/* INT1 (0xF1) traps: the saved rip is past it. KVM on AMD CPUs can leave it on
+ * the instruction, which would run forever. Probed at boot: call the first once
+ * traps work, the second from the handler of a #DB in kernel mode. */
+void cpu_probe_int1(void);
+bool cpu_int1_probe_trap(trap_frame_t* f);
+bool cpu_int1_stays(void);
 bool cpu_msr_probe_recover(trap_frame_t* frame);
 
 /* ---- CPUID as user programs see it (#241) ----
