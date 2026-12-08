@@ -102,8 +102,11 @@ void files_note_time(uint64_t realtime_ns);
 /* ---- Programs ---- */
 
 /* A program in the filesystem by its absolute path, for run= and the dynamic
- * loader. Its bytes are read through files_image_read. */
+ * loader. Its bytes are read through proc_image_read. The result is good until
+ * the fourth call after this one: copy it to keep it. */
 const lp_image_t* files_find_image(const char* path);
+/* The file p runs, if p's program is called `path` (for the debuggers). */
+bool files_exe_image(const process_t* p, const char* path, lp_image_t* img);
 bool files_image_read(uint32_t ino, uint64_t off, void* buf, uint64_t len);
 
 /* The file execve or execveat names, relative to p's directory or `dirfd`:

@@ -2351,6 +2351,12 @@ const lp_image_t* files_find_image(const char* path) {
     return &img[k];
 }
 
+bool files_exe_image(const process_t* p, const char* path, lp_image_t* img) {
+    if (!p->exe_ino || !str_eq(p->exe_path, path)) return false;
+    ino_image(p->exe_ino, p->exe_path, img);
+    return img->end != 0;
+}
+
 int64_t files_exec_image(process_t* p, int64_t dirfd, const char* upath, uint64_t flags, lp_image_t* img) {
     static char path[MEMFS_PATH_MAX];
     uint32_t ino, n = 0;

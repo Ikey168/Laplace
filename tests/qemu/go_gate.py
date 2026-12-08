@@ -54,6 +54,13 @@ def gate_backward(elf, seed):
         mcp.close()
     finally:
         m.close()
+    m = tg.Machine(seed, "run=/bin/gowiped interval=50 keyframes=64")
+    try:
+        out = m.gdb("info address main.wipe")
+        check(re.search(r'Symbol "main.wipe" is .*%x' % syms["main.wipe"][0], out) is not None,
+              "go: gdb reads the program from the target after it deleted itself")
+    finally:
+        m.close()
 
 
 def main():
