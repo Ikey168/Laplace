@@ -571,6 +571,8 @@ void laplace_main(uint32_t mb_magic, uint32_t mb_info) {
     g_rdrand = cpu_has_rdrand();
     kentropy_set_source(entropy_source, 0);
     machine_init();
+    cpu_probe_int1();
+    if (cpu_int1_stays()) kprintf("boot: INT1 leaves rip on the instruction here (KVM on AMD): corrected\n");
     if (g_opts.stepover) machine_set_step_over_tf(g_opts.stepover == 1);
     kstate_init();
     kio_init();

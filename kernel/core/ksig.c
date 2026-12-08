@@ -9,6 +9,7 @@
 #include "core/fpu.h"
 #include "core/clock.h"
 #include "core/console.h"
+#include "core/ptrace.h"
 #include "divergence.h"
 
 void* memset(void* dst, int c, size_t n);
@@ -24,6 +25,7 @@ static inline int64_t err(int e) { return -(int64_t)e; }
 #define SA_SIGINFO    0x00000004
 #define SA_RESTORER   0x04000000
 #define SA_ONSTACK    0x08000000
+#define SA_RESTART    0x10000000
 #define SA_NODEFER    0x40000000
 #define SA_RESETHAND  0x80000000u
 
@@ -169,18 +171,38 @@ void ksig_send(process_t* t, uint32_t sig, int32_t code, uint64_t val) {
         return;
     }
     sigstate_t* s = st(t);
-    if (!s || ignored(s, sig)) return;
+    if (!s || (ignored(s, sig) && !ptrace_tracer(t))) return;   /* a tracer sees them all */
     s->pending |= BIT(sig);
     s->code[sig] = code;
     s->val[sig] = val;
-    if (t->state == PROCESS_STATE_BLOCKED && !(s->blocked & BIT(sig))) {
-        machine_wake(t, err(LX_EINTR));
+    if (!(s->blocked & BIT(sig))) ksig_interrupt(t);
+}
+
+void ksig_interrupt(process_t* t) {
+    if (t->state != PROCESS_STATE_BLOCKED || t->wait_reason == WAIT_TRACE || t->wait_reason == WAIT_GROUP) return;
+    proc_arch(t)->interrupted = 1;
+    machine_wake(t, err(LX_EINTR));
+}
+
+void ksig_resend(process_t* t, uint32_t sig, bool same) {
+    sigstate_t* s = st(t);
+    if (!s || sig == 0 || sig > NSIG) return;
+    if (sig == SIG_SIGKILL) {
+        machine_kill(t, sig);
+        return;
     }
+    if (!same) {
+        s->code[sig] = SI_USER;
+        s->val[sig] = proc_arch(t)->tracer;
+    }
+    s->pending |= BIT(sig);
+    if (!(s->blocked & BIT(sig))) proc_arch(t)->pt_pass = sig;
 }
 
 bool ksig_fault_handled(const process_t* p, uint32_t sig) {
     const sigstate_t* s = st(p);
     if (!s || sig == 0 || sig > NSIG) return false;
+    if (ptrace_tracer(p)) return true;                  /* its tracer gets it */
     uint64_t h = s->act[sig].handler;
     return h != SIG_DFL && h != SIG_IGN && !(s->blocked & BIT(sig));
 }
@@ -210,6 +232,46 @@ static uint64_t get64(const uint8_t* b, uint32_t off) { uint64_t v; memcpy(&v, b
 
 static bool on_altstack(const sigstate_t* s, uint64_t sp) {
     return !(s->ss_flags & SS_DISABLE) && sp > s->ss_sp && sp <= s->ss_sp + s->ss_size;
+}
+
+void ksig_info(const process_t* p, uint32_t sig, uint8_t si[128]) {
+    const sigstate_t* s = st(p);
+    memset(si, 0, 128);
+    if (!s || sig > NSIG) return;
+    put32(si, 0, sig);
+    put32(si, 8, (uint32_t)s->code[sig]);
+    bool addr = s->sync_sig == sig || sig == SIG_SIGBUS ||
+                (s->code[sig] > 0 && (sig == SIG_SIGSEGV || sig == SIG_SIGFPE || sig == SIG_SIGILL || sig == SIG_SIGTRAP));
+    if (addr) put64(si, 16, s->val[sig]);               /* si_addr */
+    else put32(si, 16, (uint32_t)s->val[sig]);          /* si_pid, or si_tid: the timer */
+}
+
+/* ---- Interrupted calls ---- */
+
+static void make_again(process_t* p) {
+    sigstate_t* s = st(p);
+    if (p->context.rax != (uint64_t)err(LX_EINTR)) return;
+    p->context.rip -= 2;                                /* the SYSCALL instruction */
+    p->context.rax = (uint64_t)(int64_t)proc_arch(p)->orig_rax;
+    if (s->in_suspend) {
+        s->blocked = s->saved_mask;
+        s->in_suspend = 0;
+    }
+}
+
+/* Restarted after a handler with SA_RESTART: not the calls that wait for a time
+ * or for a signal. */
+static bool restarts(const process_t* p) {
+    switch (proc_arch(p)->orig_rax) {
+    case 0: case 1: case 16: case 17: case 18: case 19: case 20:         /* read, write, ioctl */
+    case 42: case 43: case 44: case 45: case 46: case 47: case 288:      /* sockets */
+    case LX_wait4:
+        return true;
+    case LX_futex:
+        return p->context.r10 == 0;                                      /* no timeout */
+    default:
+        return false;
+    }
 }
 
 static bool build_frame(process_t* p, uint32_t sig) {
@@ -266,15 +328,7 @@ static bool build_frame(process_t* p, uint32_t sig) {
     put64(sc, 184, fpaddr);
     put64(uc, UC_MASK, s->in_suspend ? s->saved_mask : s->blocked);
     uint8_t* si = f + FRAME_INFO;
-    put32(si, 0, sig);
-    put32(si, 8, (uint32_t)s->code[sig]);
-    if (fault || sig == SIG_SIGBUS) {
-        put64(si, 16, s->val[sig]);                     /* si_addr */
-    } else if (s->code[sig] == SI_TIMER) {
-        put32(si, 16, (uint32_t)s->val[sig]);           /* si_tid: the timer */
-    } else {
-        put32(si, 16, (uint32_t)s->val[sig]);           /* si_pid */
-    }
+    ksig_info(p, sig, si);
     if (!uaccess_write(p->address_space, fpaddr, fp, fbytes) ||
         !uaccess_write(p->address_space, frame, f, sizeof(f))) {
         return false;
@@ -289,7 +343,7 @@ static bool build_frame(process_t* p, uint32_t sig) {
     c->rsi = frame + FRAME_INFO;
     c->rdx = frame + FRAME_UC;
     c->rax = 0;
-    c->rflags &= ~0x400ULL;                             /* DF */
+    c->rflags &= ~0x500ULL;                             /* DF, TF */
     uint64_t mask = s->in_suspend ? s->saved_mask : s->blocked;
     mask |= a->mask;
     if (!(a->flags & SA_NODEFER)) mask |= BIT(sig);
@@ -307,11 +361,24 @@ ksig_result_t ksig_deliver(process_t* p, uint32_t* out) {
     sigstate_t* s = st(p);
     if (!s) return KSIG_NONE;
     uint64_t ready = s->pending & ~s->blocked;
-    if (!ready) return KSIG_NONE;
-    uint32_t sig = s->sync_sig && (ready & BIT(s->sync_sig)) ? s->sync_sig : (uint32_t)__builtin_ctzll(ready) + 1;
+    lp_arch_t* arch = proc_arch(p);
+    if (!ready) {
+        if (arch->interrupted) make_again(p);           /* the signal came to nothing */
+        arch->interrupted = 0;
+        return KSIG_NONE;
+    }
+    uint32_t passed = arch->pt_pass;
+    uint32_t sig = passed && (ready & BIT(passed)) ? passed : s->sync_sig && (ready & BIT(s->sync_sig)) ? s->sync_sig : (uint32_t)__builtin_ctzll(ready) + 1;
     *out = sig;
     s->pending &= ~BIT(sig);
+    arch->pt_pass = 0;
+    if (sig != passed && ptrace_signal(p, sig)) return KSIG_KILLED;
     uint64_t h = s->act[sig].handler;
+    if ((h == SIG_IGN || (h == SIG_DFL && default_action(sig) == DFL_IGNORE)) && arch->interrupted &&
+        !(s->pending & ~s->blocked)) {
+        make_again(p);
+        arch->interrupted = 0;
+    }
     if (h == SIG_IGN) {
         s->sync_sig = 0;
         return KSIG_NONE;
@@ -326,6 +393,8 @@ ksig_result_t ksig_deliver(process_t* p, uint32_t* out) {
             return KSIG_KILLED;
         }
     }
+    if (arch->interrupted && (s->act[sig].flags & SA_RESTART) && restarts(p)) make_again(p);
+    arch->interrupted = 0;
     bool ok = build_frame(p, sig);
     s->sync_sig = 0;
     if (!ok) {

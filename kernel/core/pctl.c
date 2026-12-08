@@ -11,6 +11,7 @@
 #include "core/timetravel.h"
 #include "core/console.h"
 #include "core/ksig.h"
+#include "core/ptrace.h"
 #include "core/clock.h"
 
 void* memset(void* dst, int c, size_t n);
@@ -45,6 +46,7 @@ static void share_page(void* c, uint64_t va, pte_t* pte) {
     fork_ctx_t* f = (fork_ctx_t*)c;
     uint64_t frame = *pte & LP_PTE_ADDR_MASK;
     uint32_t user = (*pte & PAGE_USER) ? PAGE_USER : 0;
+    if (*pte & PAGE_FILE) return;             /* a shared mapping: the child's own touch maps it */
     frame_share(frame);
     if (vmm_map_page(f->child, va, frame, user | PAGE_FORK_COW) != 0) {
         frame_put(frame);
@@ -63,7 +65,7 @@ static process_t* do_fork(process_t* p, int64_t* err_out) {
     }
     for (vm_region_t* r = p->address_space->regions; r; r = r->next) {
         if (!vmm_create_region(c->address_space, r->start_addr, r->end_addr - r->start_addr, r->flags,
-                               r->type, files_shared_region(r) ? "mmap" : r->name)) {
+                               r->type, r->name)) {
             proc_destroy(c);
             *err_out = err(LX_ENOMEM);
             return 0;
@@ -80,7 +82,7 @@ static process_t* do_fork(process_t* p, int64_t* err_out) {
     c->context = p->context;
     c->context.rax = 0;                        /* fork returns 0 in the child */
     memcpy(c->arch, p->arch, sizeof(lp_arch_t));
-    proc_arch(c)->traced = 0;                  /* a tracee's children are not traced */
+    proc_arch(c)->interrupted = 0;
     c->ppid = (pid_t)p->tgid;                  /* a thread's children are its group's */
     c->entry_point = p->entry_point;
     c->stack_start = p->stack_start;
@@ -110,7 +112,7 @@ static process_t* do_thread(process_t* p, int64_t* err_out) {
     c->context.rax = 0;
     memcpy(c->arch, p->arch, sizeof(lp_arch_t));
     proc_arch(c)->clear_child_tid = 0;
-    proc_arch(c)->traced = 0;
+    proc_arch(c)->interrupted = 0;
     c->tgid = p->tgid;
     c->ppid = p->ppid;
     c->entry_point = p->entry_point;
@@ -128,7 +130,10 @@ static process_t* do_thread(process_t* p, int64_t* err_out) {
 static int64_t sys_clone(process_t* p, uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,
                          uint64_t tls) {
     uint64_t thread = CLONE_VM | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
-    if ((flags & CLONE_VM) && (flags & thread) != thread) return err(LX_EINVAL);   /* vfork-like sharing */
+    /* posix_spawn's and Go's CLONE_VM|CLONE_VFORK: the child runs on a copy. It
+     * only execs or exits; what it stores before that the parent does not see. */
+    if ((flags & (CLONE_VM | CLONE_VFORK | CLONE_THREAD)) == (CLONE_VM | CLONE_VFORK)) flags &= ~(uint64_t)CLONE_VM;
+    if ((flags & CLONE_VM) && (flags & thread) != thread) return err(LX_EINVAL);
     int64_t e = 0;
     process_t* c = (flags & CLONE_THREAD) ? do_thread(p, &e) : do_fork(p, &e);
     if (!c) return e;
@@ -138,6 +143,7 @@ static int64_t sys_clone(process_t* p, uint64_t flags, uint64_t newsp, uint64_t 
     uint32_t tid = (uint32_t)c->pid;
     if (flags & CLONE_CHILD_SETTID) uaccess_write(c->address_space, ctid, &tid, 4);
     if (flags & CLONE_PARENT_SETTID) uaccess_write(p->address_space, ptid, &tid, 4);
+    ptrace_forked(p, c, flags);
     return c->pid;
 }
 
@@ -168,11 +174,43 @@ static int64_t copy_strings(process_t* p, uint64_t uarr, const char** out, uint3
     }
 }
 
-static int64_t sys_execve(process_t* p, uint64_t upath, uint64_t uargv, uint64_t uenvp) {
+static void copy_str(char* out, uint32_t cap, const char* a, const char* b) {
+    uint32_t n = 0;
+    while (*a && n < cap - 1) out[n++] = *a++;
+    while (*b && n < cap - 1) out[n++] = *b++;
+    out[n] = 0;
+}
+
+/* "#!interpreter [argument]": both, in `line`. */
+static bool script(const lp_image_t* img, char line[256], char** interp, char** arg) {
+    uint64_t n = (uint64_t)(img->end - img->start);
+    if (n > 255) n = 255;
+    if (n < 4 || !proc_image_read(img, 0, line, n) || line[0] != '#' || line[1] != '!') return false;
+    line[n] = 0;
+    char* s = line + 2;
+    for (char* e = s; ; e++) {
+        if (!*e && n == 255) return false;                    /* no end in sight */
+        if (*e && *e != '\n') continue;
+        *e = 0;
+        while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) *--e = 0;
+        break;
+    }
+    while (*s == ' ' || *s == '\t') s++;
+    *interp = s;
+    while (*s && *s != ' ' && *s != '\t') s++;
+    if (*s) *s++ = 0;
+    while (*s == ' ' || *s == '\t') s++;
+    *arg = *s ? s : 0;
+    return **interp != 0;
+}
+
+static int64_t sys_execve(process_t* p, int64_t dirfd, uint64_t upath, uint64_t uargv, uint64_t uenvp,
+                          uint64_t flags) {
     static char pool[ARG_BYTES];
-    static const char* argv[MAX_ARGS];
+    static const char* args[MAX_ARGS + 12];
     static const char* envp[MAX_ARGS];
-    static char path[256];
+    static char path[256], names[4][256], lines[4][256];
+    const char** argv = args + 12;                            /* room for scripts' interpreters in front */
     uint32_t used = 0, argc = 0, envc = 0;
     for (uint32_t i = 0; i < sizeof(path); i++) {
         if (!uaccess_read(p->address_space, upath + i, &path[i], 1)) return err(LX_EFAULT);
@@ -182,55 +220,147 @@ static int64_t sys_execve(process_t* p, uint64_t upath, uint64_t uargv, uint64_t
     int64_t rc = copy_strings(p, uargv, argv, &argc, pool, &used);
     if (rc < 0) return rc;
     if ((rc = copy_strings(p, uenvp, envp, &envc, pool, &used)) < 0) return rc;
-    const lp_image_t* img = proc_find_image(path);
-    if (!img) return err(LX_ENOENT);
-    if (!img->linux_abi) return err(8 /* ENOEXEC */);
+
+    lp_image_t img;
+    char fd[12];
+    const char* name = path;
+    uint32_t n = sizeof(fd) - 1;
+    fd[n] = 0;
+    uint32_t v = (uint32_t)dirfd;
+    do { fd[--n] = (char)('0' + v % 10); v /= 10; } while (v);
+    if (!path[0]) {
+        copy_str(names[0], sizeof(names[0]), "/dev/fd/", fd + n);  /* as Linux calls a program given by descriptor */
+        name = names[0];
+    }
+    for (uint32_t depth = 0; ; depth++) {
+        rc = files_exec_image(p, depth ? -100 /* AT_FDCWD */ : dirfd, depth ? name : path, depth ? 0 : flags, &img);
+        if (rc == err(LX_ENOENT) && name[0]) {
+            const lp_image_t* own = proc_find_image(name);    /* embedded in the kernel, or a module */
+            if (own) {
+                img = *own;
+                rc = 0;
+            }
+        }
+        if (rc < 0) return rc;
+        char *interp, *arg;
+        if (!script(&img, lines[depth], &interp, &arg)) break;
+        if (depth == 3) return err(40 /* ELOOP */);
+        /* argv[0] gives way to: interpreter, its argument, the script. */
+        if (argc) { argv++; argc--; }
+        *--argv = name;
+        if (arg) *--argv = arg;
+        *--argv = interp;
+        argc += arg ? 3 : 2;
+        name = interp;
+    }
+    if (!img.linux_abi) return err(8 /* ENOEXEC */);
+    img.name = name;
     /* The other threads go (#251); a thread that is not the leader takes
      * the group's pid, as on Linux. */
     for (uint32_t i = 0; i < proc_count();) {
         process_t* t = proc_at(i);
         if (t->tgid == p->tgid && t != p) {
+            ptrace_tracer_gone(t);
             proc_destroy(t);
+            i = 0;
             continue;
         }
         i++;
     }
     p->pid = (pid_t)p->tgid;
-    rc = proc_exec(p, img, argc, argv, envc, envp);
+    rc = proc_exec(p, &img, argc, argv, envc, envp);
     if (rc < 0) return rc;
+    files_set_exe(p, img.ino);
+    if (img.ino) {
+        /* Where the file is, not how it was reached. */
+        char at[320];
+        files_exe_path(p, at);
+        for (char* c = at; *c; c++) {
+            if (c[0] == ' ' && c[1] == '(' && c[2] == 'd') { *c = 0; break; }
+        }
+        memset(p->exe_path, 0, sizeof(p->exe_path));
+        copy_str(p->exe_path, sizeof(p->exe_path), at, "");
+    }
     files_exec(p);                              /* close-on-exec descriptors */
     ksig_exec(p);                               /* handlers back to default */
+    ptrace_exec(p);
     return 0;
 }
 
 /* ---- exit and wait ---- */
 
+static bool wanted(int64_t pid, const process_t* c) { return pid <= 0 || c->pid == pid; }   /* groups: any */
+
+/* c is `parent`'s to wait for: its child (leaders only), or a thread it traces.
+ * A child that another process traces is that one's until it lets go. */
 static bool child_matches(const process_t* parent, const process_t* c, int64_t pid) {
-    if (c->ppid != (pid_t)parent->tgid || c->pid != (pid_t)c->tgid) return false;   /* leaders only */
-    return pid <= 0 || c->pid == pid;          /* process groups: any child */
+    if (!wanted(pid, c)) return false;
+    if (ptrace_traced_by(c, parent->tgid)) return true;
+    return c->ppid == (pid_t)parent->tgid && c->pid == (pid_t)c->tgid;
 }
 
 static int64_t reap(process_t* parent, process_t* c, uint64_t ustatus) {
     int32_t status = (int32_t)c->wait_status;
     if (ustatus && !uaccess_write(parent->address_space, ustatus, &status, 4)) return err(LX_EFAULT);
     int64_t pid = c->pid;
+    if (c->ppid != (pid_t)parent->tgid) {
+        /* The tracer has seen it: now it is its parent's. */
+        proc_arch(c)->tracer = 0;
+        process_t* real = c->ppid ? proc_by_pid((uint32_t)c->ppid) : 0;
+        if (real && real->state != PROCESS_STATE_ZOMBIE) {
+            ksig_send(real, SIG_SIGCHLD, (c->wait_status & 0x7F) ? 2 : 1, (uint64_t)c->pid);
+            pctl_child_exited(c);
+            return pid;
+        }
+    }
     proc_destroy(c);
     return pid;
 }
 
-void pctl_child_exited(process_t* c) {
+/* What c has for `w` now: a stop, or its end. 0 if nothing. */
+static int64_t collect(process_t* w, process_t* c, uint64_t ustatus) {
+    uint32_t status;
+    if (ptrace_traced_by(c, w->tgid) && ptrace_report(c, &status)) {
+        if (ustatus && !uaccess_write(w->address_space, ustatus, &status, 4)) return err(LX_EFAULT);
+        return c->pid;
+    }
+    if (c->state != PROCESS_STATE_ZOMBIE) return 0;
+    if (ptrace_tracer(c) && proc_by_pid(ptrace_tracer(c)) && !ptrace_traced_by(c, w->tgid)) return 0;
+    return reap(w, c, ustatus);
+}
+
+/* A waitid waits: it looks again, from its own registers, when c has something. */
+#define WAITID_AUX 1
+#define WAITID_NR  247
+
+static bool has_news(const process_t* w, const process_t* c) {
+    if (c->state == PROCESS_STATE_ZOMBIE) {
+        return !ptrace_tracer(c) || !proc_by_pid(ptrace_tracer(c)) || ptrace_traced_by(c, w->tgid);
+    }
+    return false;
+}
+
+static void offer(process_t* c) {
     /* Any thread of the parent's group may be the one waiting. */
     for (uint32_t i = 0; i < proc_count(); i++) {
         process_t* w = proc_at(i);
-        if (w->tgid != (uint32_t)c->ppid || w->state != PROCESS_STATE_BLOCKED || w->wait_reason != WAIT_CHILD) {
-            continue;
-        }
+        if (w->state != PROCESS_STATE_BLOCKED || w->wait_reason != WAIT_CHILD) continue;
         if (!child_matches(w, c, (int64_t)w->wait_obj)) continue;
-        int64_t r = reap(w, c, w->wait_aux);
+        if (w->wait_aux == WAITID_AUX) {
+            if (!has_news(w, c)) continue;
+            w->context.rip -= 2;
+            machine_wake(w, WAITID_NR);
+            return;
+        }
+        int64_t r = collect(w, c, w->wait_aux);
+        if (!r) continue;
         machine_wake(w, r);
         return;
     }
 }
+
+void pctl_child_exited(process_t* c) { offer(c); }
+void pctl_child_stopped(process_t* c) { offer(c); }
 
 static lx_after_t sys_wait4(process_t* p, int64_t pid, uint64_t ustatus, uint64_t options,
                             uint64_t rusage, int64_t* r) {
@@ -239,15 +369,13 @@ static lx_after_t sys_wait4(process_t* p, int64_t pid, uint64_t ustatus, uint64_
         process_t* c = proc_at(i);
         if (!child_matches(p, c, pid)) continue;
         any = true;
-        if (c->state == PROCESS_STATE_ZOMBIE) {
-            if (rusage) {
-                uint8_t z[144];
-                memset(z, 0, sizeof(z));
-                uaccess_write(p->address_space, rusage, z, sizeof(z));
-            }
-            *r = reap(p, c, ustatus);
-            return LX_CONTINUE;
+        if ((*r = collect(p, c, ustatus)) == 0) continue;
+        if (rusage) {
+            uint8_t z[144];
+            memset(z, 0, sizeof(z));
+            uaccess_write(p->address_space, rusage, z, sizeof(z));
         }
+        return LX_CONTINUE;
     }
     if (!any) {
         *r = err(LX_ECHILD);
@@ -260,6 +388,41 @@ static lx_after_t sys_wait4(process_t* p, int64_t pid, uint64_t ustatus, uint64_
     p->context.rax = 0;
     machine_block(p, WAIT_CHILD, (uint64_t)pid, 0);
     p->wait_aux = ustatus;
+    return LX_SWITCHED;
+}
+
+static lx_after_t sys_waitid(process_t* p, uint64_t type, int64_t id, uint64_t uinfo, uint64_t options, int64_t* r) {
+    *r = err(LX_EINVAL);
+    if (type > 1 || !(options & 4 /* WEXITED */)) return LX_CONTINUE;      /* P_ALL, P_PID */
+    int64_t pid = type ? id : -1;
+    bool any = false;
+    uint32_t si[32];
+    memset(si, 0, sizeof(si));
+    for (uint32_t i = 0; i < proc_count(); i++) {
+        process_t* c = proc_at(i);
+        if (!child_matches(p, c, pid)) continue;
+        any = true;
+        if (!has_news(p, c)) continue;
+        si[0] = SIGCHLD;
+        si[2] = (c->wait_status & 0x7F) ? 2 : 1;                           /* CLD_KILLED, CLD_EXITED */
+        si[4] = (uint32_t)c->pid;
+        si[6] = (c->wait_status & 0x7F) ? c->wait_status & 0x7F : c->wait_status >> 8 & 0xFF;
+        if (uinfo && !uaccess_write(p->address_space, uinfo, si, sizeof(si))) {
+            *r = err(LX_EFAULT);
+            return LX_CONTINUE;
+        }
+        if (!(options & 0x1000000 /* WNOWAIT */)) reap(p, c, 0);
+        *r = 0;
+        return LX_CONTINUE;
+    }
+    if (!any || (options & WNOHANG)) {
+        *r = any ? 0 : err(LX_ECHILD);
+        if (any && uinfo) uaccess_write(p->address_space, uinfo, si, sizeof(si));
+        return LX_CONTINUE;
+    }
+    p->context.rax = 0;
+    machine_block(p, WAIT_CHILD, (uint64_t)pid, 0);
+    p->wait_aux = WAITID_AUX;
     return LX_SWITCHED;
 }
 
@@ -291,31 +454,6 @@ static lx_after_t do_kill(process_t* p, int64_t pid, uint64_t sig, int32_t code,
     return t->tgid == p->tgid && sig == SIG_SIGKILL ? LX_SWITCHED : LX_CONTINUE;
 }
 
-/* ---- ptrace ----
- *
- * Programs call it on themselves to find a debugger: PTRACE_TRACEME works
- * once, and fails when someone traces the process already. Laplace's
- * debuggers are not tracers, so it answers as on a machine with none. There
- * is no tracing of one process by another: attaching is refused, as Linux
- * refuses it without the privilege, and said on the console. */
-
-#define PTRACE_TRACEME 0
-#define PTRACE_ATTACH  16
-#define PTRACE_SEIZE   0x4206
-
-static int64_t sys_ptrace(process_t* p, uint64_t req, int64_t pid) {
-    if (req == PTRACE_TRACEME) {
-        if (proc_arch(p)->traced) return err(LX_EPERM);
-        proc_arch(p)->traced = 1;
-        return 0;
-    }
-    process_t* t = pid > 0 ? proc_by_pid((uint32_t)pid) : 0;
-    if (!t) return err(LX_ESRCH);
-    if (req != PTRACE_ATTACH && req != PTRACE_SEIZE) return err(LX_ESRCH);   /* not its tracer */
-    if (!machine_quiet()) kprintf("linux: pid %d: ptrace cannot attach to pid %d: refused\n", p->pid, t->pid);
-    return err(LX_EPERM);
-}
-
 /* ---- futex (#251) ---- */
 
 #define FUTEX_WAIT            0
@@ -329,11 +467,13 @@ static int64_t sys_ptrace(process_t* p, uint64_t req, int64_t pid) {
 #define FUTEX_CLOCK_REALTIME  256
 #define BITSET_ANY            0xFFFFFFFFu
 
-/* Waiters are processes blocked in WAIT_FUTEX on (address space, address),
- * woken in table order: deterministic, like everything the scheduler does. */
+/* Waiters are processes blocked in WAIT_FUTEX on (address space, address), or
+ * in shared memory on (file, offset), woken in table order: deterministic,
+ * like everything the scheduler does. */
 static bool futex_waiter(const process_t* t, const process_t* p, uint64_t uaddr) {
-    return t->state == PROCESS_STATE_BLOCKED && t->wait_reason == WAIT_FUTEX &&
-           t->address_space == p->address_space && t->wait_obj == uaddr;
+    if (t->state != PROCESS_STATE_BLOCKED || t->wait_reason != WAIT_FUTEX) return false;
+    if (t->address_space == p->address_space && t->wait_obj == uaddr) return true;
+    return files_shared_same(t->address_space, t->wait_obj, p->address_space, uaddr);
 }
 
 static int64_t futex_wake(process_t* p, uint64_t uaddr, uint32_t n, uint32_t bitset) {
@@ -440,13 +580,14 @@ bool pctl_syscall(process_t* p, uint64_t nr, lx_after_t* after) {
     switch (nr) {
     case LX_fork:
     case LX_vfork:
-        r = sys_clone(p, SIGCHLD, 0, 0, 0, 0);
+        r = sys_clone(p, SIGCHLD | (nr == LX_vfork ? CLONE_VFORK : 0), 0, 0, 0, 0);
         break;
     case LX_clone:
         r = sys_clone(p, a0, a1, a2, a3, a4);
         break;
     case LX_execve:
-        r = sys_execve(p, a0, a1, a2);
+    case 322:                                   /* execveat */
+        r = nr == 322 ? sys_execve(p, (int64_t)a0, a1, a2, a3, a4) : sys_execve(p, -100 /* AT_FDCWD */, a0, a1, a2, 0);
         if (r == 0) {
             *after = LX_SWITCHED;               /* the new program's registers stand */
             return true;
@@ -454,6 +595,9 @@ bool pctl_syscall(process_t* p, uint64_t nr, lx_after_t* after) {
         break;
     case LX_wait4:
         a = sys_wait4(p, (int64_t)a0, a1, a2, a3, &r);
+        break;
+    case WAITID_NR:
+        a = sys_waitid(p, a0, (int64_t)a1, a2, a3, &r);
         break;
     case LX_kill:
         a = do_kill(p, (int64_t)a0, a1, SI_USER, &r);
@@ -485,7 +629,10 @@ bool pctl_syscall(process_t* p, uint64_t nr, lx_after_t* after) {
         r = uaccess_write(p->address_space, a2, &mask, 8) ? 8 : err(LX_EFAULT);
         break;
     }
-    case 101: r = sys_ptrace(p, a0, (int64_t)a1); break;
+    case 101: r = ptrace_syscall(p, a0, (int64_t)a1, a2, a3); break;
+    case 310: case 311:                         /* process_vm_readv, process_vm_writev */
+        r = ptrace_vm_rw(p, (int64_t)a0, a1, a2, a3, a4, nr == 311);
+        break;
     case 109: r = 0; break;                     /* setpgid */
     case 121:                                   /* getpgid */
     case 124:                                   /* getsid */

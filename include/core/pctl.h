@@ -7,8 +7,9 @@
  * write-fault path, vmm_user_write_fault: the keyframe image is preserved
  * first, then the frame is unshared. A keyframe stores a shared frame once.
  *
- * execve replaces the program through the loader (#240); close-on-exec
- * descriptors close. A process that exits while its parent lives becomes a
+ * execve replaces the program through the loader (#240) with any file in the
+ * filesystem, with a name or without, or the interpreter a script names;
+ * close-on-exec descriptors close. A process that exits while its parent lives becomes a
  * zombie until wait4 reaps it; a parent waiting for it is woken at once.
  * Orphans go to pid 1. kill sends a signal (include/core/ksig.h). pids stay
  * deterministic: the counter is kernel state.
@@ -23,7 +24,8 @@
  * signal, or the last thread's exit ends the process. A leader whose own
  * thread exits stays in the table, parked, holding the group's pid and
  * address space. futex WAIT/WAKE (and the private, bitset, and requeue
- * variants) block in WAIT_FUTEX on (address space, address); waiters wake
+ * variants) block in WAIT_FUTEX on (address space, address), or in shared
+ * memory on (file, offset); waiters wake
  * in table order, so wakeups replay.
  */
 
@@ -40,5 +42,8 @@ bool pctl_syscall(process_t* p, uint64_t nr, lx_after_t* after);
 
 /* A child became a zombie: reap it into a parent waiting for it. */
 void pctl_child_exited(process_t* c);
+
+/* t stopped for its tracer (core/ptrace.h): a wait4 for it returns. */
+void pctl_child_stopped(process_t* t);
 
 #endif /* CORE_PCTL_H */

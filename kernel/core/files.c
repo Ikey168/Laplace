@@ -2,6 +2,7 @@
  * See include/core/files.h. */
 
 #include "core/files.h"
+#include "core/procfs.h"
 #include "core/linux.h"
 #include "core/kstate.h"
 #include "core/kfpages.h"
@@ -79,7 +80,10 @@ static int64_t would_block(uint32_t reason, uint64_t obj) {
 /* ---- Open file descriptions ---- */
 
 enum { OF_FREE = 0, OF_CONSOLE, OF_FILE, OF_DIR, OF_NULL, OF_ZERO, OF_RANDOM, OF_PIPE_R, OF_PIPE_W,
-       OF_SOCKET, OF_EPOLL };
+       OF_SOCKET, OF_EPOLL,
+       OF_EVENT,                /* eventfd: the count is `off`; `ino` 1 is EFD_SEMAPHORE */
+       OF_LIST,                 /* a directory of /proc: `ino` holds its entries */
+       OF_MEM };                /* /proc/PID/mem: `ino` is the pid */
 
 typedef struct {
     uint32_t refs;
@@ -102,9 +106,6 @@ static memfs_t   g_fs;
 static ofile_t*  g_of;
 static uint32_t  g_nof;
 static uint64_t  g_fs_now;           /* file times: the last wall time read */
-static lp_image_t g_seed_images[32]; /* programs and libraries loaded from the seed */
-static char      g_seed_paths[32][96];
-static uint32_t  g_nseed_images;
 
 static fdt_t* fdt(process_t* p) { return (fdt_t*)p->files; }
 
@@ -148,12 +149,15 @@ static int32_t pipe_alloc(void) {
 
 /* ---- epoll (#253) ---- */
 
-#define EP_MAX 64
+#define EP_MAX 256
+#define EPOLLET (1u << 31)
 
 typedef struct {
     int32_t  fd;
     uint32_t events;
     uint64_t data;
+    int32_t  of;             /* the description: the entry goes with its last descriptor */
+    uint32_t told;           /* EPOLLET: ready and reported, and ready ever since */
 } ep_item_t;
 
 typedef struct {
@@ -182,6 +186,18 @@ static int32_t epoll_alloc(void) {
     memset(&g_ep[id], 0, sizeof(epoll_t));
     g_ep[id].used = true;
     return (int32_t)id;
+}
+
+/* A description closed: no set watches it any more. */
+static void epoll_forget(int32_t of) {
+    for (uint32_t i = 0; i < g_nep; i++) {
+        epoll_t* e = &g_ep[i];
+        for (uint32_t k = 0; e->used && k < e->n;) {
+            if (e->it[k].of != of) { k++; continue; }
+            e->n--;
+            for (uint32_t m = k; m < e->n; m++) e->it[m] = e->it[m + 1];
+        }
+    }
 }
 
 static void pipe_end_closed(uint32_t id, bool write_end) {
@@ -222,66 +238,106 @@ static uint64_t shared_off(const vm_region_t* r, uint64_t va) {
     return va - (from_hex(r->name + 6, 9) << 12);
 }
 
-/* The file is gone: its mappings are plain memory now. */
-static void shared_detach(uint32_t ino) {
+uint32_t files_shared_ino(const vm_region_t* r) { return shared_ino(r); }
+
+uint64_t files_shared_frame(const vm_region_t* r, uint64_t va, bool write) {
+    return memfs_map_page(&g_fs, shared_ino(r), shared_off(r, va) >> 12, true, write) & ~0xFFFULL;
+}
+
+bool files_shared_exists(const vm_region_t* r, uint64_t va) {
+    return memfs_map_page(&g_fs, shared_ino(r), shared_off(r, va) >> 12, false, false) != 0;
+}
+
+bool files_shared_read(const vm_region_t* r, uint64_t va, void* dst, uint64_t len) {
+    memfs_stat_t st;
+    uint64_t off = shared_off(r, va);
+    if (memfs_stat(&g_fs, shared_ino(r), &st) < 0 || off >= PAGE_ALIGN(st.size)) return false;
+    memset(dst, 0, len);
+    return memfs_map_read(&g_fs, shared_ino(r), off, dst, len) >= 0;
+}
+
+/* Some process other than `but`'s maps the file. */
+static bool shared_mapped(uint32_t ino, const vm_space_t* but) {
     for (uint32_t i = 0; i < proc_count(); i++) {
         vm_space_t* s = proc_at(i)->address_space;
-        for (vm_region_t* r = s ? s->regions : 0; r; r = r->next) {
-            if (!files_shared_region(r) || shared_ino(r) != ino) continue;
-            memset(r->name, 0, sizeof(r->name));
-            memcpy(r->name, "mmap", 4);
+        for (vm_region_t* r = s && s != but ? s->regions : 0; r; r = r->next) {
+            if (files_shared_region(r) && shared_ino(r) == ino) return true;
         }
     }
+    return false;
 }
 
-void files_shared_sync(vm_space_t* s, uint64_t lo, uint64_t hi) {
+/* The regions that name a file hold one open reference between them. */
+static void shared_map(vm_region_t* r, uint32_t ino, uint64_t off) {
+    if (!shared_mapped(ino, 0)) memfs_open_ref(&g_fs, ino, 1);
+    shared_attach(r, ino, off);
+}
+
+void files_shared_unmapped(uint32_t ino) {
+    if (!shared_mapped(ino, 0)) memfs_open_ref(&g_fs, ino, -1);
+}
+
+void files_space_gone(vm_space_t* s) {
     for (vm_region_t* r = s->regions; r; r = r->next) {
-        if (!files_shared_region(r) || r->end_addr <= lo || r->start_addr >= hi) continue;
-        uint64_t a = r->start_addr > lo ? r->start_addr : lo, end = r->end_addr < hi ? r->end_addr : hi;
-        uint32_t ino = shared_ino(r);
-        memfs_stat_t st;
-        if (memfs_stat(&g_fs, ino, &st) < 0) continue;
-        while (a < end) {
-            uint8_t mem[512], file[512];
-            uint64_t off = shared_off(r, a), n = end - a < sizeof(mem) ? end - a : sizeof(mem);
-            if (off >= PAGE_ALIGN(st.size)) break;
-            if (!uaccess_read(s, a, mem, n)) break;
-            bool same = memfs_map_read(&g_fs, ino, off, file, n) == (int64_t)n;
-            for (uint64_t i = 0; same && i < n; i++) same = mem[i] == file[i];
-            if (!same) memfs_map_write(&g_fs, ino, off, mem, n);
-            a += n;
+        if (!files_shared_region(r)) continue;
+        bool seen = false;
+        for (vm_region_t* q = s->regions; q != r; q = q->next) {
+            seen |= files_shared_region(q) && shared_ino(q) == shared_ino(r);
         }
+        if (!seen && !shared_mapped(shared_ino(r), s)) memfs_open_ref(&g_fs, shared_ino(r), -1);
     }
 }
 
-static vm_region_t* shared_find(process_t* p, uint32_t ino) {
-    for (vm_region_t* r = p->address_space->regions; r; r = r->next) {
-        if (files_shared_region(r) && shared_ino(r) == ino) return r;
+bool files_shared_anon(vm_region_t* r) {
+    uint32_t ino;
+    if (memfs_create_unnamed(&g_fs, 0777, "dev/zero", &ino) < 0) return false;
+    if (ino > SHARED_INO_MAX || memfs_truncate(&g_fs, ino, r->end_addr - r->start_addr) < 0) {
+        memfs_open_ref(&g_fs, ino, 0);
+        return false;
+    }
+    shared_map(r, ino, 0);
+    return true;
+}
+
+void files_shared_moved(vm_region_t* to, const vm_region_t* from) {
+    shared_attach(to, shared_ino(from), shared_off(from, from->start_addr));
+}
+
+bool files_shared_same(vm_space_t* a, uint64_t va, vm_space_t* b, uint64_t vb) {
+    vm_region_t* x = vmm_find_region(a, va);
+    vm_region_t* y = vmm_find_region(b, vb);
+    return x && y && files_shared_region(x) && files_shared_region(y) && shared_ino(x) == shared_ino(y) &&
+           shared_off(x, va) == shared_off(y, vb);
+}
+
+uint64_t files_shared_alias(vm_space_t* of, uint64_t va, vm_space_t* s, uint32_t n) {
+    vm_region_t* x = of ? vmm_find_region(of, va) : 0;
+    if (!x || !files_shared_region(x)) return 0;
+    for (vm_region_t* r = s->regions; r; r = r->next) {
+        if (!files_shared_region(r) || shared_ino(r) != shared_ino(x)) continue;
+        uint64_t a = shared_off(x, va) - shared_off(r, 0);
+        if (a < r->start_addr || a >= r->end_addr || (s == of && a == va)) continue;
+        if (!n--) return a;
     }
     return 0;
 }
 
-/* Before p uses the file: what it stored through its mapping is in it. */
-static void shared_to_file(process_t* p, uint32_t ino) {
-    if (shared_find(p, ino)) files_shared_sync(p->address_space, 0, ~0ULL);
-}
-
-/* After p wrote file bytes [off, off + len): they are in its mapping. */
-static void file_to_shared(process_t* p, uint32_t ino, uint64_t off, uint64_t len) {
-    for (vm_region_t* r = p->address_space->regions; r; r = r->next) {
-        if (!files_shared_region(r) || shared_ino(r) != ino) continue;
-        for (uint64_t done = 0; done < len;) {
-            uint8_t b[512];
-            uint64_t n = len - done < sizeof(b) ? len - done : sizeof(b);
-            uint64_t va = off + done - shared_off(r, 0);
-            uint64_t page_left = 4096 - (va & 0xFFF);
-            if (n > page_left) n = page_left;
-            if (va >= r->start_addr && va < r->end_addr && memfs_read(&g_fs, ino, off + done, b, n) == (int64_t)n) {
-                uaccess_write(p->address_space, va, b, n);
+/* Change a file's size: mappings lose the pages past its new end. */
+static int fs_truncate(uint32_t ino, uint64_t size) {
+    memfs_stat_t st;
+    if (memfs_stat(&g_fs, ino, &st) == 0 && size < st.size && shared_mapped(ino, 0)) {
+        tt_before_mapping_change();
+        for (uint32_t i = 0; i < proc_count(); i++) {
+            vm_space_t* s = proc_at(i)->address_space;
+            for (vm_region_t* r = s ? s->regions : 0; r; r = r->next) {
+                if (!files_shared_region(r) || shared_ino(r) != ino) continue;
+                for (uint64_t a = r->start_addr; a < r->end_addr; a += PAGE_SIZE) {
+                    if (shared_off(r, a) >= PAGE_ALIGN(size) && vmm_get_physical_addr(s, a)) vmm_unmap_page(s, a);
+                }
             }
-            done += n;
         }
     }
+    return memfs_truncate(&g_fs, ino, size);
 }
 
 static int32_t of_alloc(uint32_t kind, uint32_t ino, uint32_t flags) {
@@ -304,7 +360,7 @@ static int32_t of_alloc(uint32_t kind, uint32_t ino, uint32_t flags) {
     o->ino = ino;
     o->flags = flags;
     o->off = 0;
-    if (kind == OF_FILE || kind == OF_DIR) memfs_open_ref(&g_fs, ino, 1);
+    if (kind == OF_FILE || kind == OF_DIR || kind == OF_LIST) memfs_open_ref(&g_fs, ino, 1);
     return (int32_t)id;
 }
 
@@ -312,10 +368,9 @@ static void of_put(int32_t id) {
     if (id < 0 || (uint32_t)id >= g_nof || !g_of[id].refs) return;
     ofile_t* o = &g_of[id];
     if (--o->refs) return;
-    if (o->kind == OF_FILE || o->kind == OF_DIR) {
+    if (g_nep) epoll_forget(id);
+    if (o->kind == OF_FILE || o->kind == OF_DIR || o->kind == OF_LIST) {
         memfs_open_ref(&g_fs, o->ino, -1);
-        memfs_stat_t st;
-        if (memfs_stat(&g_fs, o->ino, &st) < 0) shared_detach(o->ino);   /* it was the file's last */
     }
     if (o->kind == OF_PIPE_R || o->kind == OF_PIPE_W) pipe_end_closed(o->ino, o->kind == OF_PIPE_W);
     if (o->kind == OF_SOCKET) {
@@ -367,6 +422,8 @@ void files_proc_new(process_t* p) {
     fdt_t* t = fdt_new();
     if (!t) panic("files: out of memory for a descriptor table");
     p->files = t;
+    uint32_t exe;
+    if (p->exe_path[0] == '/' && memfs_lookup(&g_fs, MEMFS_ROOT, p->exe_path, true, &exe) == 0) files_set_exe(p, exe);
     int32_t con = of_alloc(OF_CONSOLE, 0, O_RDWR);
     t->of[0] = con;
     t->of[1] = con;
@@ -374,7 +431,14 @@ void files_proc_new(process_t* p) {
     g_of[con].refs = 3;
 }
 
+void files_set_exe(process_t* p, uint32_t ino) {
+    if (ino) memfs_open_ref(&g_fs, ino, 1);
+    if (p->exe_ino) memfs_open_ref(&g_fs, p->exe_ino, -1);
+    p->exe_ino = ino;
+}
+
 void files_proc_gone(process_t* p) {
+    files_set_exe(p, 0);
     fdt_t* t = fdt(p);
     if (!t) return;
     if (--t->users) {
@@ -404,9 +468,11 @@ void files_fork(process_t* parent, process_t* child) {
         }
     }
     child->files = t;
+    files_set_exe(child, parent->exe_ino);
 }
 
 void files_share(process_t* parent, process_t* child) {
+    files_set_exe(child, parent->exe_ino);
     fdt_t* t = fdt(parent);
     if (!t) {
         files_proc_new(child);
@@ -455,6 +521,11 @@ static int64_t base_dir(process_t* p, int64_t dirfd, const char* path, uint32_t*
 static bool str_eq(const char* a, const char* b) {
     while (*a && *a == *b) { a++; b++; }
     return *a == *b;
+}
+
+static bool starts(const char* s, const char* k) {
+    while (*k) if (*s++ != *k++) return false;
+    return true;
 }
 
 static uint32_t dev_kind(const char* path) {
@@ -594,6 +665,28 @@ static int64_t sock_recv(process_t* p, ofile_t* o, uint64_t buf, uint64_t len, u
 }
 
 /* Read `len` bytes at `off` (or the description's offset if off < 0). */
+/* /proc/PID/mem: the process's memory, at its addresses, protected or not. */
+static int64_t mem_rw(process_t* p, ofile_t* o, uint64_t buf, uint64_t len, int64_t off, bool write) {
+    process_t* t = proc_by_pid(o->ino);
+    if (!t || t->state == PROCESS_STATE_ZOMBIE) return 0;
+    uint64_t pos = off < 0 ? o->off : (uint64_t)off, done = 0;
+    uint8_t tmp[512];
+    while (done < len) {
+        uint64_t n = len - done < sizeof(tmp) ? len - done : sizeof(tmp);
+        uint64_t left = PAGE_SIZE - ((pos + done) & 0xFFF);
+        if (n > left) n = left;
+        bool there = write ? uaccess_read(p->address_space, buf + done, tmp, n) &&
+                                 uaccess_poke(t->address_space, pos + done, tmp, n)
+                           : uaccess_read(t->address_space, pos + done, tmp, n) &&
+                                 uaccess_write(p->address_space, buf + done, tmp, n);
+        if (!there) break;
+        done += n;
+    }
+    if (len && !done) return err(LX_EIO);
+    if (off < 0) o->off += done;
+    return (int64_t)done;
+}
+
 static int64_t do_read(process_t* p, ofile_t* o, uint64_t buf, uint64_t len, int64_t off) {
     if ((o->flags & O_ACCMODE) == O_WRONLY) return err(LX_EBADF);
     uint8_t tmp[512];
@@ -609,6 +702,15 @@ static int64_t do_read(process_t* p, ofile_t* o, uint64_t buf, uint64_t len, int
         return sock_recv(p, o, buf, len, 0, 0, 0);
     case OF_NULL:
         return 0;
+    case OF_EVENT: {
+        if (len < 8) return err(LX_EINVAL);
+        if (!o->off) return (o->flags & O_NONBLOCK) ? err(LX_EAGAIN) : would_block(WAIT_PIPE, 0);
+        uint64_t v = o->ino ? 1 : o->off;
+        if (!uaccess_write(p->address_space, buf, &v, 8)) return err(LX_EFAULT);
+        o->off -= v;
+        g_changed = true;
+        return 8;
+    }
     case OF_ZERO: {
         uint64_t done = 0;
         memset(tmp, 0, sizeof(tmp));
@@ -626,14 +728,15 @@ static int64_t do_read(process_t* p, ofile_t* o, uint64_t buf, uint64_t len, int
         if (kentropy_fill(rnd, (uint32_t)len) != ENTROPY_REC_OK) return err(LX_EAGAIN);
         return uaccess_write(p->address_space, buf, rnd, len) ? (int64_t)len : err(LX_EFAULT);
     }
-    case OF_DIR:
+    case OF_DIR: case OF_LIST:
         return err(LX_EISDIR);
+    case OF_MEM:
+        return mem_rw(p, o, buf, len, off, false);
     case OF_FILE:
         break;
     default:
         return err(LX_EBADF);
     }
-    shared_to_file(p, o->ino);
     uint64_t pos = off < 0 ? o->off : (uint64_t)off;
     uint64_t done = 0;
     while (done < len) {
@@ -656,9 +759,20 @@ static int64_t do_write(process_t* p, ofile_t* o, uint64_t buf, uint64_t len, in
     switch (o->kind) {
     case OF_CONSOLE: return write_console(p, buf, len);
     case OF_PIPE_W: return pipe_write(p, o, buf, len);
+    case OF_EVENT: {
+        uint64_t v;
+        if (len < 8) return err(LX_EINVAL);
+        if (!uaccess_read(p->address_space, buf, &v, 8)) return err(LX_EFAULT);
+        if (v == ~0ULL) return err(LX_EINVAL);
+        if (v > ~0ULL - 1 - o->off) return (o->flags & O_NONBLOCK) ? err(LX_EAGAIN) : would_block(WAIT_PIPE, 0);
+        o->off += v;
+        g_changed = true;
+        return 8;
+    }
     case OF_SOCKET: return sock_send(p, o, buf, len, 0, 0, 0);
     case OF_NULL: case OF_ZERO: case OF_RANDOM: return (int64_t)len;
-    case OF_DIR: return err(LX_EISDIR);
+    case OF_DIR: case OF_LIST: return err(LX_EISDIR);
+    case OF_MEM: return mem_rw(p, o, buf, len, off, true);
     case OF_FILE: break;
     default: return err(LX_EBADF);
     }
@@ -676,7 +790,6 @@ static int64_t do_write(process_t* p, ofile_t* o, uint64_t buf, uint64_t len, in
     uint8_t tmp[512];
     uint64_t done = 0;
     int64_t bad = 0;
-    shared_to_file(p, o->ino);
     while (done < len && !bad) {
         uint64_t n = len - done < sizeof(tmp) ? len - done : sizeof(tmp);
         if (!uaccess_read(p->address_space, buf + done, tmp, n)) {
@@ -687,7 +800,6 @@ static int64_t do_write(process_t* p, ofile_t* o, uint64_t buf, uint64_t len, in
         if (w < 0) bad = w;
         else done += (uint64_t)w;
     }
-    file_to_shared(p, o->ino, pos, done);
     if (bad) return done ? (int64_t)done : bad;
     if (off < 0) o->off += done;
     return (int64_t)done;
@@ -696,7 +808,7 @@ static int64_t do_write(process_t* p, ofile_t* o, uint64_t buf, uint64_t len, in
 static int64_t sys_rw(process_t* p, int64_t fd, uint64_t buf, uint64_t len, int64_t off, bool write) {
     ofile_t* o = of_get(p, fd);
     if (!o) return err(LX_EBADF);
-    if (off >= 0 && o->kind != OF_FILE) return err(LX_ESPIPE);
+    if (off >= 0 && o->kind != OF_FILE && o->kind != OF_MEM) return err(LX_ESPIPE);
     return write ? do_write(p, o, buf, len, off) : do_read(p, o, buf, len, off);
 }
 
@@ -717,127 +829,212 @@ static int64_t sys_rwv(process_t* p, int64_t fd, uint64_t iov, uint64_t cnt, boo
     return total;
 }
 
-/* ---- /proc ---- */
+/* ---- /proc and /sys (core/procfs.h) ---- */
 
-enum { PROC_NONE = 0, PROC_STATUS, PROC_COMM, PROC_MAPS, PROC_EXE };
-
-/* Is `path` one of /proc's files? Whose, in *t. */
-static uint32_t proc_kind(process_t* p, const char* path, process_t** t) {
-    static const char* const names[] = { "status", "comm", "maps", "exe" };
-    const char* s = path;
-    for (const char* k = "/proc/"; *k; k++, s++) if (*s != *k) return PROC_NONE;
-    if (*s >= '1' && *s <= '9') {
-        uint64_t pid = 0;
-        while (*s >= '0' && *s <= '9' && pid < (1u << 30)) pid = pid * 10 + (uint64_t)(*s++ - '0');
-        *t = proc_by_pid((uint32_t)pid);
-    } else {
-        for (const char* k = "self"; *k; k++, s++) if (*s != *k) return PROC_NONE;
-        *t = proc_by_pid(p->tgid);
-        if (!*t) *t = p;
-    }
-    if (!*t || *s++ != '/') return PROC_NONE;
-    for (uint32_t i = 0; i < 4; i++) if (str_eq(s, names[i])) return PROC_STATUS + i;
-    return PROC_NONE;
-}
-
-static bool exe_exists(const process_t* t) {
-    uint32_t ino;
-    return t->exe_path[0] != '/' || memfs_lookup(&g_fs, MEMFS_ROOT, t->exe_path, true, &ino) == 0;
-}
-
-/* What the exe link says. A program embedded in the kernel is at the root, as
- * gdb sees it. Returns the length. */
-static uint32_t exe_target(const process_t* t, char* out) {
-    uint32_t n = 0;
-    if (t->exe_path[0] != '/') out[n++] = '/';
-    for (uint32_t i = 0; i < sizeof(t->exe_path) && t->exe_path[i]; i++) out[n++] = t->exe_path[i];
-    if (!exe_exists(t)) for (const char* s = " (deleted)"; *s; s++) out[n++] = *s;
+static uint32_t append(char* out, uint32_t n, const char* t) {
+    while (*t && n < 319) out[n++] = *t++;
     out[n] = 0;
     return n;
 }
 
-/* A path that is an exe link becomes the program's. */
-static void follow_exe(process_t* p, char* path) {
-    process_t* t;
-    if (proc_kind(p, path, &t) == PROC_EXE) exe_target(t, path);
+static const char* last_part(const char* path) {
+    const char* b = path;
+    for (; *path; path++) if (*path == '/') b = path + 1;
+    return b;
 }
 
-static char     g_text[32768];
-static uint32_t g_text_len;
-
-static void text(const char* s) { while (*s && g_text_len < sizeof(g_text)) g_text[g_text_len++] = *s++; }
-static void text_num(uint64_t v, uint32_t base, int width) {
-    char b[24];
-    int n = 0;
-    do { b[n++] = "0123456789abcdef"[v % base]; v /= base; } while (v);
-    while (n < width) b[n++] = '0';
-    while (n && g_text_len < sizeof(g_text)) g_text[g_text_len++] = b[--n];
-}
-static void text_field(const char* name, uint64_t v) { text(name); text(":\t"); text_num(v, 10, 1); text("\n"); }
-
-static void proc_text(process_t* reader, process_t* t, uint32_t kind) {
-    g_text_len = 0;
-    if (kind == PROC_COMM) {
-        text(t->name);
-        text("\n");
-    } else if (kind == PROC_STATUS) {
-        text("Name:\t"); text(t->name);
-        text("\nUmask:\t"); text_num(fdt(t) ? fdt(t)->umask : 022, 8, 4);
-        text("\nState:\t");
-        text(t->state == PROCESS_STATE_ZOMBIE ? "Z (zombie)\n" :
-             t == reader || t->state != PROCESS_STATE_BLOCKED ? "R (running)\n" : "S (sleeping)\n");
-        text_field("Tgid", t->tgid);
-        text_field("Ngid", 0);
-        text_field("Pid", (uint64_t)t->pid);
-        text_field("PPid", (uint64_t)t->ppid);
-        text_field("TracerPid", proc_arch(t)->traced ? (uint64_t)t->ppid : 0);
-        text("Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t64\nGroups:\t0 \n");
-        uint64_t size = 0;
-        for (vm_region_t* r = t->address_space ? t->address_space->regions : 0; r; r = r->next) {
-            size += r->end_addr - r->start_addr;
-        }
-        text("VmSize:\t"); text_num(size >> 10, 10, 1); text(" kB\n");
-        text_field("Threads", proc_group_size(t->tgid));
-        text("NoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed:\t1\nCpus_allowed_list:\t0\n");
-    } else {
-        for (vm_region_t* r = t->address_space ? t->address_space->regions : 0; r; r = r->next) {
-            text_num(r->start_addr, 16, 8); text("-"); text_num(r->end_addr, 16, 8);
-            text(r->flags & VMM_FLAG_READ ? " r" : " -");
-            text(r->flags & VMM_FLAG_WRITE ? "w" : "-");
-            text(r->flags & VMM_FLAG_EXEC ? "x" : "-");
-            text(files_shared_region(r) ? "s" : "p");
-            text(" 00000000 00:00 0 ");
-            if (r->type == VMM_REGION_HEAP) text("                 [heap]");
-            if (r->type == VMM_REGION_STACK) text("                 [stack]");
-            text("\n");
-        }
-    }
+/* Where the file is now, or what it was. */
+static void ino_path(uint32_t ino, const char* was, char* out) {
+    if (memfs_file_path(&g_fs, ino, out, 320) >= 0) return;
+    const char* label = memfs_label(&g_fs, ino);
+    uint32_t n = label[0] ? append(out, append(out, 0, "/"), label) : append(out, 0, was[0] ? was : "/");
+    append(out, n, " (deleted)");
 }
 
-/* Open one: an unnamed file holding its text now. */
-static int64_t open_text(process_t* p, process_t* t, uint32_t kind, uint64_t flags) {
-    if (flags & O_ACCMODE) return err(LX_EACCES);
-    proc_text(p, t, kind);
+bool files_fd_open(process_t* p, int32_t fd) { return fdt(p) && of_get(p, fd) != 0; }
+uint32_t files_umask(process_t* p) { return fdt(p) ? fdt(p)->umask : 022; }
+
+void files_cwd_path(process_t* p, char* out, uint32_t cap) {
+    if (!fdt(p) || memfs_path(&g_fs, fdt(p)->cwd, out, cap) < 0) append(out, 0, "/");
+}
+
+/* A program embedded in the kernel is at the root, as gdb sees it. */
+void files_exe_path(process_t* p, char* out) {
+    if (p->exe_ino) ino_path(p->exe_ino, p->exe_path, out);
+    else append(out, append(out, 0, "/"), last_part(p->exe_path));
+}
+
+/* A program embedded in the kernel, or a module, gets its file when someone
+ * wants to read it or run it again. */
+static void embedded_exe(process_t* p) {
+    const lp_image_t* img = p->exe_ino ? 0 : proc_find_image(p->exe_path);
+    char path[320];
     uint32_t ino;
-    int r = memfs_create_unnamed(&g_fs, 0444, &ino);
-    if (r < 0) return mfs_err(r);
-    int64_t w = memfs_write(&g_fs, ino, 0, g_text, g_text_len);
-    int32_t of = w < 0 ? -1 : of_alloc(OF_FILE, ino, 0);
-    if (of < 0) {
-        memfs_open_ref(&g_fs, ino, 0);              /* nothing has it open: freed */
-        return w < 0 ? w : err(LX_ENOMEM);
+    if (!img || !img->start) return;
+    files_exe_path(p, path);
+    if (memfs_lookup(&g_fs, MEMFS_ROOT, path, true, &ino) < 0) {
+        uint64_t len = (uint64_t)(img->end - img->start);
+        if (memfs_create(&g_fs, MEMFS_ROOT, path, MEMFS_REG, 0755, 0, &ino) < 0) return;
+        if (memfs_write(&g_fs, ino, 0, img->start, len) != (int64_t)len) {
+            memfs_unlink(&g_fs, MEMFS_ROOT, path, false);
+            return;
+        }
     }
-    int64_t fd = fd_install(p, of, 0, (flags & O_CLOEXEC) != 0);
+    files_set_exe(p, ino);
+}
+
+void files_fd_path(process_t* p, int32_t fd, char* out) {
+    ofile_t* o = of_get(p, fd);
+    out[0] = 0;
+    if (!o) return;
+    const char* what = 0;
+    switch (o->kind) {
+    case OF_FILE: case OF_DIR: ino_path(o->ino, "", out); return;
+    case OF_LIST: append(out, 0, memfs_label(&g_fs, o->ino)); return;
+    case OF_CONSOLE: append(out, 0, "/dev/pts/0"); return;
+    case OF_NULL: append(out, 0, "/dev/null"); return;
+    case OF_ZERO: append(out, 0, "/dev/zero"); return;
+    case OF_RANDOM: append(out, 0, "/dev/urandom"); return;
+    case OF_EPOLL: append(out, 0, "anon_inode:[eventpoll]"); return;
+    case OF_EVENT: append(out, 0, "anon_inode:[eventfd]"); return;
+    case OF_PIPE_R: case OF_PIPE_W: what = "pipe:["; break;
+    case OF_SOCKET: what = "socket:["; break;
+    default: return;
+    }
+    char num[16];
+    uint32_t n = append(out, 0, what), v = 10000 + o->ino, k = sizeof(num) - 1;
+    num[k] = 0;
+    do { num[--k] = (char)('0' + v % 10); v /= 10; } while (v);
+    append(out, append(out, n, num + k), "]");
+}
+
+void files_region_name(process_t* p, const vm_region_t* r, char* out, uint64_t* off, uint32_t* ino) {
+    out[0] = 0;
+    if (files_shared_region(r)) {
+        *ino = shared_ino(r);
+        *off = shared_off(r, r->start_addr);
+        ino_path(*ino, "", out);
+    } else if (r->type == VMM_REGION_HEAP) {
+        append(out, 0, "[heap]");
+    } else if (r->type == VMM_REGION_STACK) {
+        append(out, 0, "[stack]");
+    } else if (str_eq(r->name, "text")) {
+        *ino = p->exe_ino ? p->exe_ino : 1;
+        for (vm_region_t* q = p->address_space->regions; q; q = q->next) {
+            if (!str_eq(q->name, "text")) continue;
+            *off = r->start_addr - q->start_addr;
+            break;
+        }
+        files_exe_path(p, out);
+    }
+}
+
+/* The path a *at() call means: one relative to a directory of /proc is made
+ * absolute, in place. */
+static void proc_relative(process_t* p, int64_t dirfd, char* path, uint32_t cap) {
+    ofile_t* o = path[0] == '/' || (int32_t)dirfd == AT_FDCWD ? 0 : of_get(p, (int32_t)dirfd);
+    if (!o || o->kind != OF_LIST) return;
+    const char* dir = memfs_label(&g_fs, o->ino);
+    uint32_t dl = 0, n = 0;
+    while (dir[dl]) dl++;
+    while (path[n]) n++;
+    if (dl + n + 2 > cap) return;
+    for (uint32_t i = n + 1; i-- > 0;) path[dl + 1 + i] = path[i];
+    memcpy(path, dir, dl);
+    path[dl] = '/';
+}
+
+/* The file a link of /proc leads to, and not by its path: it may have none. */
+static int64_t link_ino(const pf_node_t* n, uint32_t* ino) {
+    if (PF_IS_EXE(n)) embedded_exe(n->t);
+    if (PF_IS_EXE(n) && n->t->exe_ino) {
+        *ino = n->t->exe_ino;
+        return 0;
+    }
+    ofile_t* o = PF_IS_FD(n) ? of_get(n->t, n->fd) : 0;
+    if (o && (o->kind == OF_FILE || o->kind == OF_DIR)) {
+        *ino = o->ino;
+        return 0;
+    }
+    if (PF_IS_FD(n)) return err(LX_EACCES);
+    char to[320];
+    procfs_readlink(n, to);
+    return mfs_err(memfs_lookup(&g_fs, MEMFS_ROOT, to, true, ino));
+}
+
+/* A link of /proc that is a path (self, cwd, root, mounts): the path. */
+static void proc_follow(const pf_node_t* n, char* path) {
+    char to[320];
+    procfs_readlink(n, to);
+    append(path, to[0] == '/' ? 0 : append(path, 0, "/proc/"), to);
+}
+
+/* A path to an inode: through /proc's links, then the filesystem. */
+static int64_t lookup(process_t* p, int64_t dirfd, char* path, bool follow, uint32_t* ino) {
+    proc_relative(p, dirfd, path, MEMFS_PATH_MAX);
+    pf_node_t n;
+    if (path[0] == '/' && procfs_find(p, path, &n)) return n.kind == PF_LINK && follow ? link_ino(&n, ino) : err(LX_EACCES);
+    uint32_t dir;
+    int64_t rc = base_dir(p, dirfd, path, &dir);
+    return rc < 0 ? rc : mfs_err(memfs_lookup(&g_fs, dir, path, follow, ino));
+}
+
+static int64_t install(process_t* p, int32_t of, bool cloexec) {
+    if (of < 0) return err(LX_ENOMEM);
+    int64_t fd = fd_install(p, of, 0, cloexec);
     if (fd < 0) of_put(of);
     return fd;
 }
 
-static void proc_stat(uint32_t kind, uint64_t out[18]) {
+/* Open a file or directory of /proc: an unnamed file holding its text, or its
+ * entries as getdents64 gives them, now. */
+static int64_t open_proc(process_t* p, const pf_node_t* n, const char* path, uint64_t flags) {
+    if (n->kind == PF_MEM) return install(p, of_alloc(OF_MEM, (uint32_t)n->t->pid, (uint32_t)flags & O_ACCMODE), (flags & O_CLOEXEC) != 0);
+    if (n->kind == PF_DIR && (flags & O_ACCMODE)) return err(LX_EISDIR);
+    if (n->kind == PF_FILE && (flags & O_DIRECTORY)) return err(LX_ENOTDIR);
+    uint32_t ino;
+    int r = memfs_create_unnamed(&g_fs, n->kind == PF_DIR ? 0555 : 0444, path, &ino);
+    if (r < 0) return mfs_err(r);
+    int64_t w = 0;
+    if (n->kind == PF_FILE) {
+        uint32_t len;
+        const char* t = procfs_text(p, n, &len);
+        if (len) w = memfs_write(&g_fs, ino, 0, t, len);
+    } else {
+        uint64_t at = 0;
+        char name[32];
+        uint8_t type;
+        for (uint32_t i = 0; w >= 0 && procfs_dirent(n, i, name, &type); i++) {
+            uint8_t rec[64];
+            uint32_t nl = 0;
+            while (name[nl]) nl++;
+            uint16_t reclen = (uint16_t)((19 + nl + 1 + 7) & ~7u);
+            uint64_t d_ino = 4026531840ULL + i, d_off = at + reclen;
+            memset(rec, 0, sizeof(rec));
+            memcpy(rec, &d_ino, 8);
+            memcpy(rec + 8, &d_off, 8);
+            memcpy(rec + 16, &reclen, 2);
+            rec[18] = type;
+            memcpy(rec + 19, name, nl);
+            w = memfs_write(&g_fs, ino, at, rec, reclen);
+            at += reclen;
+        }
+    }
+    int32_t of = w < 0 ? -1 : of_alloc(n->kind == PF_DIR ? OF_LIST : OF_FILE, ino, 0);
+    if (of < 0) {
+        memfs_open_ref(&g_fs, ino, 0);              /* nothing has it open: freed */
+        return w < 0 ? w : err(LX_ENOMEM);
+    }
+    return install(p, of, (flags & O_CLOEXEC) != 0);
+}
+
+static void proc_stat(const pf_node_t* n, uint64_t out[18]) {
     memset(out, 0, 18 * sizeof(uint64_t));
     out[0] = 4;
-    out[1] = 2000 + kind;
-    out[2] = 1;
-    out[3] = kind == PROC_EXE ? S_IFLNK | 0777 : S_IFREG | 0444;
+    out[1] = 4026531840ULL + n->id + (n->t ? (uint64_t)n->t->pid * 256 : 0);
+    out[2] = n->kind == PF_DIR ? 2 : 1;
+    out[3] = n->kind == PF_LINK ? S_IFLNK | 0777 : n->kind == PF_DIR ? S_IFDIR | 0555 :
+             n->kind == PF_MEM ? S_IFREG | 0600 : S_IFREG | 0444;
     out[7] = 1024;
 }
 
@@ -847,12 +1044,12 @@ static void proc_stat(uint32_t kind, uint64_t out[18]) {
 #define MFD_KNOWN   0x1B                            /* CLOEXEC, ALLOW_SEALING, NOEXEC_SEAL, EXEC */
 
 static int64_t sys_memfd_create(process_t* p, uint64_t uname, uint64_t flags) {
-    char name[250];
-    int64_t rc = get_path(p, uname, name, sizeof(name));
+    char name[256] = "memfd:";
+    int64_t rc = get_path(p, uname, name + 6, 250);
     if (rc < 0 && rc != err(LX_ENOENT)) return rc == err(E_ENAMETOOLONG) ? err(LX_EINVAL) : rc;   /* "" is fine */
     if (flags & ~(uint64_t)MFD_KNOWN) return err(LX_EINVAL);
     uint32_t ino;
-    int r = memfs_create_unnamed(&g_fs, 0777, &ino);
+    int r = memfs_create_unnamed(&g_fs, 0777, name, &ino);
     if (r < 0) return mfs_err(r);
     int32_t of = of_alloc(OF_FILE, ino, O_RDWR);
     if (of < 0) {
@@ -874,10 +1071,23 @@ static int64_t sys_openat(process_t* p, int64_t dirfd, uint64_t upath, uint64_t 
     uint32_t acc = (uint32_t)flags & O_ACCMODE;
     uint32_t keep = acc | ((uint32_t)flags & (O_APPEND | O_NONBLOCK));
     if ((flags & O_TMPFILE) == O_TMPFILE) return err(E_EOPNOTSUPP);
-    process_t* t;
-    uint32_t pk = proc_kind(p, path, &t);
-    if (pk == PROC_EXE) exe_target(t, path);
-    else if (pk) return open_text(p, t, pk, flags);
+    proc_relative(p, dirfd, path, sizeof(path));
+    pf_node_t n;
+    bool pf = path[0] == '/' && procfs_find(p, path, &n);
+    if (pf && n.kind == PF_LINK && (flags & O_NOFOLLOW)) return err(E_ELOOP);
+    if (pf && n.kind == PF_LINK && !PF_IS_EXE(&n) && !PF_IS_FD(&n)) {
+        proc_follow(&n, path);
+        pf = procfs_find(p, path, &n);
+    }
+    if (pf && n.kind != PF_LINK) return open_proc(p, &n, path, flags);
+    if (pf && PF_IS_FD(&n)) {
+        ofile_t* o = of_get(n.t, n.fd);
+        if (o->kind != OF_FILE && o->kind != OF_DIR) {           /* a pipe, the console, a socket: itself */
+            if (o->kind == OF_SOCKET || o->kind == OF_EPOLL) return err(6 /* ENXIO */);
+            o->refs++;
+            return install(p, (int32_t)(o - g_of), cloexec);
+        }
+    }
     uint32_t dk = dev_kind(path);
     if (dk) {
         int32_t of = of_alloc(dk, 0, keep);
@@ -886,12 +1096,17 @@ static int64_t sys_openat(process_t* p, int64_t dirfd, uint64_t upath, uint64_t 
         if (fd < 0) of_put(of);
         return fd;
     }
-    uint32_t dir;
-    if ((rc = base_dir(p, dirfd, path, &dir)) < 0) return rc;
+    uint32_t dir = 0;
+    if (!pf && (rc = base_dir(p, dirfd, path, &dir)) < 0) return rc;
     uint32_t ino;
-    int r = memfs_lookup(&g_fs, dir, path, !(flags & O_NOFOLLOW), &ino);
+    int r = pf ? (int)link_ino(&n, &ino) : memfs_lookup(&g_fs, dir, path, !(flags & O_NOFOLLOW), &ino);
     if (r == 0 && (flags & O_CREAT) && (flags & O_EXCL)) return err(LX_EEXIST);
-    if (r == -MEMFS_ENOENT && (flags & O_CREAT)) {
+    if (r == -MEMFS_ENOENT && (flags & O_CREAT) && !pf) {
+        if (starts(path, "/dev/shm/")) {                         /* shm_open's directory */
+            uint32_t d;
+            memfs_create(&g_fs, MEMFS_ROOT, "/dev", MEMFS_DIR, 0755, 0, &d);
+            memfs_create(&g_fs, MEMFS_ROOT, "/dev/shm", MEMFS_DIR, 01777, 0, &d);
+        }
         r = memfs_create(&g_fs, dir, path, MEMFS_REG, (uint16_t)(mode & ~fdt(p)->umask & 07777), 0, &ino);
     }
     if (r < 0) return mfs_err(r);
@@ -900,8 +1115,11 @@ static int64_t sys_openat(process_t* p, int64_t dirfd, uint64_t upath, uint64_t 
     if (st.type == MEMFS_LNK) return err(E_ELOOP);           /* O_NOFOLLOW on a link */
     if ((flags & O_DIRECTORY) && st.type != MEMFS_DIR) return err(LX_ENOTDIR);
     if (st.type == MEMFS_DIR && acc != 0) return err(LX_EISDIR);
+    for (uint32_t i = 0; acc != 0 && i < proc_count(); i++) {
+        if (proc_at(i)->exe_ino == ino) return err(26 /* ETXTBSY */);
+    }
     if ((flags & O_TRUNC) && st.type == MEMFS_REG && acc != 0) {
-        if ((r = memfs_truncate(&g_fs, ino, 0)) < 0) return mfs_err(r);
+        if ((r = fs_truncate(ino, 0)) < 0) return mfs_err(r);
     }
     int32_t of = of_alloc(st.type == MEMFS_DIR ? OF_DIR : OF_FILE, ino, keep);
     if (of < 0) return err(LX_ENOMEM);
@@ -973,9 +1191,39 @@ static int64_t stat_ofile(ofile_t* o, uint64_t st[18]) {
         int r = memfs_stat(&g_fs, o->ino, &s);
         if (r < 0) return mfs_err(r);
         fill_stat(&s, st);
+    } else if (o->kind == OF_LIST || o->kind == OF_MEM) {
+        pf_node_t n = { o->kind == OF_LIST ? PF_DIR : PF_MEM, o->ino, 0, 0 };
+        proc_stat(&n, st);
     } else {
         dev_stat(o->kind, st);
     }
+    return 0;
+}
+
+static int64_t path_stat(process_t* p, int64_t dirfd, char* path, bool follow, uint64_t st[18]) {
+    proc_relative(p, dirfd, path, MEMFS_PATH_MAX);
+    pf_node_t n;
+    bool pf = path[0] == '/' && procfs_find(p, path, &n);
+    if (pf && follow && PF_IS_FD(&n)) return stat_ofile(of_get(n.t, n.fd), st);
+    if (pf && follow && n.kind == PF_LINK && !PF_IS_EXE(&n)) {
+        proc_follow(&n, path);
+        pf = procfs_find(p, path, &n);
+    }
+    if (pf && !(follow && n.kind == PF_LINK)) {
+        proc_stat(&n, st);
+        return 0;
+    }
+    uint32_t dk = pf ? 0 : dev_kind(path);
+    if (dk) {
+        dev_stat(dk, st);
+        return 0;
+    }
+    uint32_t ino;
+    int64_t rc = lookup(p, dirfd, path, follow, &ino);
+    if (rc < 0) return rc;
+    memfs_stat_t s;
+    memfs_stat(&g_fs, ino, &s);
+    fill_stat(&s, st);
     return 0;
 }
 
@@ -996,26 +1244,7 @@ static int64_t sys_fstatat(process_t* p, int64_t dirfd, uint64_t upath, uint64_t
         }
     } else {
         if (rc < 0) return rc;
-        process_t* t;
-        uint32_t pk = proc_kind(p, path, &t);
-        if (pk == PROC_EXE && !(flags & AT_SYMLINK_NOFOLLOW)) {
-            exe_target(t, path);
-            pk = PROC_NONE;
-        }
-        uint32_t dk = dev_kind(path);
-        if (pk) {
-            proc_stat(pk, st);
-        } else if (dk) {
-            dev_stat(dk, st);
-        } else {
-            uint32_t dir, ino;
-            if ((rc = base_dir(p, dirfd, path, &dir)) < 0) return rc;
-            int r = memfs_lookup(&g_fs, dir, path, !(flags & AT_SYMLINK_NOFOLLOW), &ino);
-            if (r < 0) return mfs_err(r);
-            memfs_stat_t s;
-            memfs_stat(&g_fs, ino, &s);
-            fill_stat(&s, st);
-        }
+        if ((rc = path_stat(p, dirfd, path, !(flags & AT_SYMLINK_NOFOLLOW), st)) < 0) return rc;
     }
     return uaccess_write(p->address_space, ust, st, 144) ? 0 : err(LX_EFAULT);
 }
@@ -1042,26 +1271,7 @@ static int64_t sys_statx(process_t* p, int64_t dirfd, uint64_t upath, uint64_t f
         if (!o) return err(LX_EBADF);
         if ((rc = stat_ofile(o, st)) < 0) return rc;
     } else {
-        process_t* t;
-        uint32_t pk = proc_kind(p, path, &t);
-        if (pk == PROC_EXE && !(flags & AT_SYMLINK_NOFOLLOW)) {
-            exe_target(t, path);
-            pk = PROC_NONE;
-        }
-        uint32_t dk = dev_kind(path);
-        if (pk) {
-            proc_stat(pk, st);
-        } else if (dk) {
-            dev_stat(dk, st);
-        } else {
-            uint32_t dir, ino;
-            if ((rc = base_dir(p, dirfd, path, &dir)) < 0) return rc;
-            int r = memfs_lookup(&g_fs, dir, path, !(flags & AT_SYMLINK_NOFOLLOW), &ino);
-            if (r < 0) return mfs_err(r);
-            memfs_stat_t s;
-            memfs_stat(&g_fs, ino, &s);
-            fill_stat(&s, st);
-        }
+        if ((rc = path_stat(p, dirfd, path, !(flags & AT_SYMLINK_NOFOLLOW), st)) < 0) return rc;
     }
     uint8_t x[256];
     memset(x, 0, sizeof(x));
@@ -1110,8 +1320,18 @@ static int64_t sys_lseek(process_t* p, int64_t fd, int64_t off, uint64_t whence)
 static int64_t sys_getdents64(process_t* p, int64_t fd, uint64_t buf, uint64_t len) {
     ofile_t* o = of_get(p, fd);
     if (!o) return err(LX_EBADF);
-    if (o->kind != OF_DIR) return err(LX_ENOTDIR);
+    if (o->kind != OF_DIR && o->kind != OF_LIST) return err(LX_ENOTDIR);
     uint64_t done = 0;
+    while (o->kind == OF_LIST) {
+        uint8_t rec[64];
+        uint16_t rl;
+        if (memfs_read(&g_fs, o->ino, o->off, rec, sizeof(rec)) < 24) return (int64_t)done;
+        memcpy(&rl, rec + 16, 2);
+        if (done + rl > len) return done ? (int64_t)done : err(LX_EINVAL);
+        if (!uaccess_write(p->address_space, buf + done, rec, rl)) return err(LX_EFAULT);
+        done += rl;
+        o->off += rl;
+    }
     for (;;) {
         uint32_t ino, nl;
         const char* name;
@@ -1278,9 +1498,11 @@ static int64_t sys_readlinkat(process_t* p, int64_t dirfd, uint64_t upath, uint6
     int64_t rc = get_path(p, upath, path, sizeof(path));
     if (rc < 0) return rc;
     char out[MEMFS_PATH_MAX];
-    process_t* t;
-    if (proc_kind(p, path, &t) == PROC_EXE) {
-        uint64_t n = exe_target(t, out);
+    proc_relative(p, dirfd, path, sizeof(path));
+    pf_node_t pn;
+    if (path[0] == '/' && procfs_find(p, path, &pn)) {
+        if (pn.kind != PF_LINK) return err(LX_EINVAL);
+        uint64_t n = procfs_readlink(&pn, out);
         if (n > size) n = size;
         return uaccess_write(p->address_space, buf, out, n) ? (int64_t)n : err(LX_EFAULT);
     }
@@ -1292,18 +1514,19 @@ static int64_t sys_readlinkat(process_t* p, int64_t dirfd, uint64_t upath, uint6
     return uaccess_write(p->address_space, buf, out, (uint64_t)r) ? r : err(LX_EFAULT);
 }
 
-static int64_t sys_faccessat(process_t* p, int64_t dirfd, uint64_t upath, uint64_t flags) {
+static int64_t sys_faccessat(process_t* p, int64_t dirfd, uint64_t upath, uint64_t mode, uint64_t flags) {
     char path[MEMFS_PATH_MAX];
-    uint32_t dir, ino;
+    uint32_t ino;
     int64_t rc = get_path(p, upath, path, sizeof(path));
     if (rc < 0) return rc;
-    process_t* t;
-    uint32_t pk = proc_kind(p, path, &t);
-    if (dev_kind(path) || (pk && pk != PROC_EXE)) return 0;
-    follow_exe(p, path);
-    if ((rc = base_dir(p, dirfd, path, &dir)) < 0) return rc;
-    /* Everyone is root: existence is the only check. */
-    return mfs_err(memfs_lookup(&g_fs, dir, path, !(flags & AT_SYMLINK_NOFOLLOW), &ino));
+    proc_relative(p, dirfd, path, sizeof(path));
+    pf_node_t n;
+    if (dev_kind(path) || (path[0] == '/' && procfs_find(p, path, &n))) return 0;
+    /* Everyone is root: existence, and an execute bit if asked for. */
+    if ((rc = lookup(p, dirfd, path, !(flags & AT_SYMLINK_NOFOLLOW), &ino)) < 0) return rc;
+    memfs_stat_t st;
+    memfs_stat(&g_fs, ino, &st);
+    return (mode & 1) && st.type == MEMFS_REG && !(st.mode & 0111) ? err(LX_EACCES) : 0;
 }
 
 static int64_t sys_truncate_path(process_t* p, uint64_t upath, int64_t len) {
@@ -1313,15 +1536,14 @@ static int64_t sys_truncate_path(process_t* p, uint64_t upath, int64_t len) {
     if (rc < 0) return rc;
     if (len < 0) return err(LX_EINVAL);
     int r = memfs_lookup(&g_fs, fdt(p)->cwd, path, true, &ino);
-    return r < 0 ? mfs_err(r) : mfs_err(memfs_truncate(&g_fs, ino, (uint64_t)len));
+    return r < 0 ? mfs_err(r) : mfs_err(fs_truncate(ino, (uint64_t)len));
 }
 
 static int64_t sys_ftruncate(process_t* p, int64_t fd, int64_t len) {
     ofile_t* o = of_get(p, fd);
     if (!o) return err(LX_EBADF);
     if (o->kind != OF_FILE || (o->flags & O_ACCMODE) == 0 || len < 0) return err(LX_EINVAL);
-    shared_to_file(p, o->ino);
-    return mfs_err(memfs_truncate(&g_fs, o->ino, (uint64_t)len));
+    return mfs_err(fs_truncate(o->ino, (uint64_t)len));
 }
 
 static int64_t sys_chmodat(process_t* p, int64_t dirfd, uint64_t upath, uint64_t mode) {
@@ -1382,20 +1604,15 @@ static int64_t sys_mmap_file(process_t* p, uint64_t addr, uint64_t len, uint64_t
     }
     if (o->kind != OF_FILE) return err(19 /* ENODEV */);
     if (off & 0xFFF) return err(LX_EINVAL);
-    /* MAP_SHARED of a file works read-only, where it reads like a private
-     * copy, and writable for a file with no name, mapped so once at a time
-     * (include/core/files.h). */
-    bool shared = (flags & 0x03) == 0x01 && (prot & LX_PROT_WRITE);
+    bool shared = (flags & 0x03) == 0x01;
     if ((o->flags & O_ACCMODE) == O_WRONLY) return err(LX_EACCES);
     if (shared) {
-        memfs_stat_t s;
-        if (memfs_stat(&g_fs, o->ino, &s) < 0 || s.nlink || o->ino > SHARED_INO_MAX ||
-            shared_find(p, o->ino)) {
-            return err(19 /* ENODEV */);
-        }
-        if ((o->flags & O_ACCMODE) != O_RDWR) return err(LX_EACCES);
+        if ((prot & LX_PROT_WRITE) && (o->flags & O_ACCMODE) != O_RDWR) return err(LX_EACCES);
+        if (o->ino > SHARED_INO_MAX) return err(19 /* ENODEV */);
+        int64_t at = vm_mmap(p, addr, len, prot, (flags & ~0x03ULL) | 0x02 | MAP_ANONYMOUS, -1, 0);
+        if (at >= 0) shared_map(vmm_find_region(p->address_space, (uint64_t)at), o->ino, off);
+        return at;
     }
-    shared_to_file(p, o->ino);
     /* A private copy of the file's pages, made now: map writable, fill, then
      * set the protection asked for. */
     uint64_t f = (flags & ~0x03ULL) | 0x02 | MAP_ANONYMOUS;
@@ -1412,7 +1629,6 @@ static int64_t sys_mmap_file(process_t* p, uint64_t addr, uint64_t len, uint64_t
         if (!uaccess_write(p->address_space, (uint64_t)at + done, tmp, (uint64_t)got)) break;
         done += (uint64_t)got;
     }
-    if (shared) shared_attach(vmm_find_region(p->address_space, (uint64_t)at), o->ino, off);
     if (!(prot & LX_PROT_WRITE) || !(prot & LX_PROT_READ)) vm_mprotect(p, (uint64_t)at, len, prot);
     return at;
 }
@@ -1487,6 +1703,8 @@ static uint32_t ready_mask(ofile_t* o) {
     }
     case OF_SOCKET:
         return net_ready((int32_t)o->ino);
+    case OF_EVENT:
+        return (o->off ? POLLIN | POLLRDNORM : 0) | (o->off < ~0ULL - 1 ? POLLOUT | POLLWRNORM : 0);
     case OF_EPOLL:
         return 0;                                    /* an epoll set in a poll: not ready */
     default:
@@ -1598,8 +1816,20 @@ static int64_t read_timeout(process_t* p, uint64_t u, uint64_t ns_scale, int64_t
     return 0;
 }
 
-/* epoll_wait: the interest list's ready entries (level-triggered; EPOLLET
- * is treated as level, EPOLLONESHOT disarms an entry once reported). */
+/* After a call that may have used up readiness: an EPOLLET entry is due again
+ * once it was not ready. Only calls make a file less ready, so looking after
+ * each one misses none. */
+static void epoll_rearm(void) {
+    for (uint32_t i = 0; i < g_nep; i++) {
+        for (uint32_t k = 0; g_ep[i].used && k < g_ep[i].n; k++) {
+            ep_item_t* it = &g_ep[i].it[k];
+            if (it->told) it->told &= ready_mask(&g_of[it->of]);
+        }
+    }
+}
+
+/* epoll_wait: the interest list's ready entries. EPOLLET reports an entry when
+ * it becomes ready; EPOLLONESHOT disarms it once reported. */
 static int64_t do_epoll_wait(process_t* p, int64_t epfd, uint64_t uev, int64_t maxev, int64_t timeout_ns,
                              bool retry) {
     ofile_t* eo = of_get(p, epfd);
@@ -1610,12 +1840,15 @@ static int64_t do_epoll_wait(process_t* p, int64_t epfd, uint64_t uev, int64_t m
     bool outside = false;
     for (uint32_t i = 0; i < e->n && ready < maxev; i++) {
         ep_item_t* it = &e->it[i];
-        ofile_t* o = of_get(p, it->fd);
-        if (!o) continue;
+        ofile_t* o = &g_of[it->of];
         outside |= on_console(o);
         uint32_t want = it->events & 0xFFFF;
         uint32_t m = ready_mask(o) & (want | POLLERR | POLLHUP);
         if (!m || !want) continue;
+        if (it->events & EPOLLET) {
+            if (!(m & ~it->told)) continue;
+            it->told |= m;
+        }
         uint8_t ev[12];
         memcpy(ev, &m, 4);
         memcpy(ev + 4, &it->data, 8);
@@ -1809,13 +2042,26 @@ static int64_t sys_epoll_create(process_t* p, uint64_t flags) {
     return fd;
 }
 
+static int64_t sys_eventfd(process_t* p, uint64_t count, uint64_t flags) {
+    if (flags & ~(uint64_t)(1 | O_NONBLOCK | O_CLOEXEC)) return err(LX_EINVAL);
+    int32_t of = of_alloc(OF_EVENT, (uint32_t)flags & 1, O_RDWR | ((uint32_t)flags & O_NONBLOCK));
+    if (of >= 0) g_of[of].off = (uint32_t)count;
+    return install(p, of, (flags & O_CLOEXEC) != 0);
+}
+
 static int64_t sys_epoll_ctl(process_t* p, int64_t epfd, uint64_t op, int64_t fd, uint64_t uev) {
     ofile_t* eo = of_get(p, epfd);
     if (!eo || eo->kind != OF_EPOLL) return err(eo ? LX_EINVAL : LX_EBADF);
-    if (!of_get(p, fd) || fd == epfd) return err(LX_EBADF);
+    ofile_t* o = of_get(p, fd);
+    if (!o) return err(LX_EBADF);
+    if (o == eo) return err(LX_EINVAL);
+    if (op == 1 && (o->kind == OF_FILE || o->kind == OF_DIR || o->kind == OF_LIST || o->kind == OF_MEM ||
+                    o->kind == OF_NULL || o->kind == OF_ZERO)) {
+        return err(LX_EPERM);                                       /* always ready: nothing to wait for */
+    }
     epoll_t* e = &g_ep[eo->ino];
     uint32_t i = 0;
-    while (i < e->n && e->it[i].fd != fd) i++;
+    while (i < e->n && (e->it[i].fd != fd || e->it[i].of != (int32_t)(o - g_of))) i++;
     uint8_t ev[12];
     if (op != 2 && !uaccess_read(p->address_space, uev, ev, 12)) return err(LX_EFAULT);
     switch (op) {
@@ -1827,6 +2073,8 @@ static int64_t sys_epoll_ctl(process_t* p, int64_t epfd, uint64_t op, int64_t fd
     case 3:                                                         /* EPOLL_CTL_MOD */
         if (i == e->n) return err(LX_ENOENT);
         e->it[i].fd = (int32_t)fd;
+        e->it[i].of = (int32_t)(o - g_of);
+        e->it[i].told = 0;
         memcpy(&e->it[i].events, ev, 4);
         memcpy(&e->it[i].data, ev + 4, 8);
         return 0;
@@ -1867,6 +2115,7 @@ void files_retry_waiters(void) {
             } else {
                 bool handled;
                 r = dispatch(p, nr, &handled);
+                if (g_nep) epoll_rearm();
             }
             if (r == err(E_BLOCK)) continue;
             machine_wake(p, r);
@@ -1931,8 +2180,12 @@ static int64_t dispatch(process_t* p, uint64_t nr, bool* handled) {
         break;
     case 26:                                                                     /* msync */
         if (a0 & 0xFFF) { r = err(LX_EINVAL); break; }
-        files_shared_sync(p->address_space, a0, a0 + a1);
-        r = 0;
+        r = 0;                                  /* the mapping is the file */
+        for (uint64_t a = a0; a < a0 + PAGE_ALIGN(a1) && r == 0;) {
+            vm_region_t* m = vmm_find_region(p->address_space, a);
+            if (m) a = m->end_addr;
+            else r = err(LX_ENOMEM);
+        }
         break;
     case 319: r = sys_memfd_create(p, a0, a1); break;
     case 16:  r = ioctl(p, (int64_t)a0, a1, a2); break;
@@ -1942,8 +2195,8 @@ static int64_t dispatch(process_t* p, uint64_t nr, bool* handled) {
               break;                                                             /* pwrite64 */
     case 19:  r = sys_rwv(p, (int64_t)a0, a1, a2, false); break;                 /* readv */
     case 20:  r = sys_rwv(p, (int64_t)a0, a1, a2, true); break;                  /* writev */
-    case 21:  r = sys_faccessat(p, AT_FDCWD, a0, 0); break;                      /* access */
-    case 269: case 439: r = sys_faccessat(p, (int64_t)a0, a1, nr == 439 ? a3 : 0); break;
+    case 21:  r = sys_faccessat(p, AT_FDCWD, a0, a1, 0); break;                      /* access */
+    case 269: case 439: r = sys_faccessat(p, (int64_t)a0, a1, a2, nr == 439 ? a3 : 0); break;
     case 32:  r = sys_dup(p, (int64_t)a0, 0, false); break;
     case 33:  r = sys_dup3(p, (int64_t)a0, (int64_t)a1, 0, true); break;         /* dup2 */
     case 292: r = sys_dup3(p, (int64_t)a0, (int64_t)a1, a2, false); break;       /* dup3 */
@@ -2028,6 +2281,8 @@ static int64_t dispatch(process_t* p, uint64_t nr, bool* handled) {
     case 53:  r = err(97); break;                                                /* socketpair: AF_UNIX */
     case 54:  r = sys_sockopt(p, (int64_t)a0, a1, a2, a3, a4, false); break;     /* setsockopt */
     case 55:  r = sys_sockopt(p, (int64_t)a0, a1, a2, a3, a4, true); break;      /* getsockopt */
+    case 284: r = sys_eventfd(p, a0, 0); break;
+    case 290: r = sys_eventfd(p, a0, a1); break;                                 /* eventfd2 */
     case 213: r = (int64_t)a0 <= 0 ? err(LX_EINVAL) : sys_epoll_create(p, 0); break;
     case 291: r = sys_epoll_create(p, a0); break;                                /* epoll_create1 */
     case 233: r = sys_epoll_ctl(p, (int64_t)a0, a1, (int64_t)a2, a3); break;
@@ -2046,6 +2301,7 @@ bool files_syscall(process_t* p, uint64_t nr, int64_t* ret) {
     int64_t r = is_poll_call(nr) ? poll_call(p, nr, false)
                                                                  : dispatch(p, nr, &handled);
     if (!handled) return false;
+    if (g_nep) epoll_rearm();
     if (r == err(E_BLOCK)) {
         machine_block(p, g_block_reason, g_block_obj, g_block_deadline);
         p->wait_aux = nr;                 /* what files_retry_waiters runs again */
@@ -2064,27 +2320,70 @@ static uint64_t fs_now(void) { return g_fs_now; }
 
 /* ---- Programs in the filesystem ---- */
 
+bool files_image_read(uint32_t ino, uint64_t off, void* buf, uint64_t len) {
+    return memfs_read(&g_fs, ino, off, buf, len) == (int64_t)len;
+}
+
+static void ino_image(uint32_t ino, const char* name, lp_image_t* img) {
+    memfs_stat_t st;
+    memfs_stat(&g_fs, ino, &st);
+    uint64_t len;
+    memset(img, 0, sizeof(*img));
+    img->name = name;
+    img->start = memfs_seed_bytes(&g_fs, ino, &len);       /* 0: read by inode */
+    img->end = img->start + st.size;
+    img->ino = ino;
+    img->linux_abi = true;
+}
+
 const lp_image_t* files_find_image(const char* path) {
+    static lp_image_t img[4];
+    static char names[4][96];
+    static uint32_t next;
     if (!g_fs.inodes || path[0] != '/') return 0;
     uint32_t ino;
-    if (memfs_lookup(&g_fs, MEMFS_ROOT, path, true, &ino) < 0) return 0;
-    uint64_t len;
-    const uint8_t* bytes = memfs_seed_bytes(&g_fs, ino, &len);
-    if (!bytes) return 0;
-    for (uint32_t i = 0; i < g_nseed_images; i++) {
-        if (g_seed_images[i].start == bytes) return &g_seed_images[i];
+    memfs_stat_t st;
+    if (memfs_lookup(&g_fs, MEMFS_ROOT, path, true, &ino) < 0 || memfs_stat(&g_fs, ino, &st) < 0 || st.type != MEMFS_REG) return 0;
+    uint32_t k = next++ % 4, n = 0;                        /* a program and its loader at a time */
+    while (path[n] && n < sizeof(names[0]) - 1) { names[k][n] = path[n]; n++; }
+    names[k][n] = 0;
+    ino_image(ino, names[k], &img[k]);
+    return &img[k];
+}
+
+bool files_exe_image(const process_t* p, const char* path, lp_image_t* img) {
+    if (!p->exe_ino || !str_eq(p->exe_path, path)) return false;
+    ino_image(p->exe_ino, p->exe_path, img);
+    return img->end != 0;
+}
+
+int64_t files_exec_image(process_t* p, int64_t dirfd, const char* upath, uint64_t flags, lp_image_t* img) {
+    static char path[MEMFS_PATH_MAX];
+    uint32_t ino, n = 0;
+    while (upath[n] && n < sizeof(path) - 1) { path[n] = upath[n]; n++; }
+    path[n] = 0;
+    if (!fdt(p)) return err(LX_ENOENT);
+    if (!n) {
+        ofile_t* o = of_get(p, (int32_t)dirfd);
+        if (!(flags & AT_EMPTY_PATH)) return err(LX_ENOENT);
+        if (!o) return err(LX_EBADF);
+        if (o->kind != OF_FILE) return err(LX_EACCES);
+        ino = o->ino;
+    } else {
+        int64_t rc = lookup(p, dirfd, path, !(flags & AT_SYMLINK_NOFOLLOW), &ino);
+        if (rc < 0) return rc;
     }
-    if (g_nseed_images == sizeof(g_seed_images) / sizeof(g_seed_images[0])) return 0;
-    lp_image_t* img = &g_seed_images[g_nseed_images];
-    char* name = g_seed_paths[g_nseed_images++];
-    uint32_t n = 0;
-    while (path[n] && n < sizeof(g_seed_paths[0]) - 1) { name[n] = path[n]; n++; }
-    name[n] = 0;
-    img->name = name;
-    img->start = bytes;
-    img->end = bytes + len;
-    img->linux_abi = true;
-    return img;
+    memfs_stat_t st;
+    memfs_stat(&g_fs, ino, &st);
+    if (st.type == MEMFS_LNK) return err(E_ELOOP);
+    if (st.type != MEMFS_REG || !(st.mode & 0111)) return err(LX_EACCES);
+    for (uint32_t i = 0; st.nlink && i < g_nof; i++) {
+        if (g_of[i].refs && g_of[i].kind == OF_FILE && g_of[i].ino == ino && (g_of[i].flags & O_ACCMODE)) {
+            return err(26 /* ETXTBSY */);
+        }
+    }
+    ino_image(ino, 0, img);
+    return 0;
 }
 
 /* ---- Keyframes: the tree ---- */
@@ -2213,7 +2512,7 @@ static void files_save(ksf_writer_t* w, void* ctx) {
     }
 }
 
-static int epolls_restore(ksf_reader_t* r) {
+static int epolls_restore(ksf_reader_t* r, uint32_t version) {
     if (g_ep) memset(g_ep, 0, (uint64_t)g_nep * sizeof(epoll_t));
     uint32_t n = ksf_get_u32(r);
     for (uint32_t k = 0; k < n && r->ok; k++) {
@@ -2234,7 +2533,14 @@ static int epolls_restore(ksf_reader_t* r) {
         e->used = true;
         e->n = ksf_get_u32(r);
         if (e->n > EP_MAX) return -1;
-        ksf_get(r, e->it, e->n * sizeof(ep_item_t));
+        if (version >= 5) {
+            ksf_get(r, e->it, e->n * sizeof(ep_item_t));
+            for (uint32_t i = 0; i < e->n; i++) {
+                if ((uint32_t)e->it[i].of >= g_nof || !g_of[e->it[i].of].refs) return -1;
+            }
+            continue;
+        }
+        return e->n ? -1 : 0;          /* sets that did not say which descriptions they watch */
     }
     return r->ok ? 0 : -1;
 }
@@ -2279,7 +2585,7 @@ static int pipes_restore(ksf_reader_t* r) {
 
 static int files_restore(ksf_reader_t* r, uint32_t version, void* ctx) {
     (void)ctx;
-    if (version < 1 || version > 4) return -1;
+    if (version < 1 || version > 5) return -1;
     pipes_clear();
     /* The process table was rebuilt without descriptor tables; descriptions
      * are rebuilt here, and the inodes' open counts came with the tree. */
@@ -2336,7 +2642,7 @@ static int files_restore(ksf_reader_t* r, uint32_t version, void* ctx) {
         }
     }
     if (version >= 3 && pipes_restore(r) != 0) return -1;
-    if (version >= 4 && epolls_restore(r) != 0) return -1;
+    if (version >= 4 && epolls_restore(r, version) != 0) return -1;
     return r->ok ? 0 : -1;
 }
 
@@ -2402,8 +2708,8 @@ void files_init(const uint8_t* seed, uint64_t len, const char* seed_name) {
         kprintf("files: seed image %s: %u entries, %lu bytes, crc %08x\n", seed_name, g_fs.used - 1,
                 len, g_fs.seed_crc);
     }
-    static const ksf_subsys_t fs = { KS_ID_FS, "fs", 1, fs_save, fs_restore, fs_sum, 0 };
-    static const ksf_subsys_t files = { KS_ID_FILES, "files", 4, files_save, files_restore, files_sum, 0 };
+    static const ksf_subsys_t fs = { KS_ID_FS, "fs", 2, fs_save, fs_restore, fs_sum, 0 };
+    static const ksf_subsys_t files = { KS_ID_FILES, "files", 5, files_save, files_restore, files_sum, 0 };
     if (kstate_register(&fs) != KSF_OK || kstate_register(&files) != KSF_OK) {
         panic("files: cannot register keyframe sections");
     }

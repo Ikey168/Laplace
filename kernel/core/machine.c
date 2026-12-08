@@ -23,6 +23,7 @@
 #include "core/kio.h"
 #include "core/pctl.h"
 #include "core/ksig.h"
+#include "core/ptrace.h"
 #include "core/files.h"
 #include "core/clock.h"
 #include "core/preempt.h"
@@ -69,6 +70,8 @@ static machine_hwbp_t g_hwbp[MACHINE_MAX_HWBP];
 static bool           g_hwbp_armed;      /* some slot is set */
 static bool           g_hwbp_active;     /* a search or continue wants them on */
 static uint64_t       g_dr_enabled;      /* DR6 B0-B3 bits of the slots DR7 enables now */
+static int            g_dr_bp[MACHINE_MAX_HWBP];     /* the breakpoint each is for */
+static uint64_t       g_dr_addr[MACHINE_MAX_HWBP];   /* and where */
 
 /* #245: the slot of the armed preemption point's breakpoint (-1: none), and
  * single-stepping the whole segment for it (no slot free). */
@@ -87,6 +90,13 @@ static bool           g_step_over;       /* entering: step over the breakpoints 
  * point then matched is not reported again when that process resumes there. */
 static bool           g_bp_reported;
 static uint64_t       g_bp_rip;
+/* Replay: the program trapped itself (a step its tracer asked for, its own trap
+ * flag, int1), and the machine stopped for a debugger before that became the
+ * entry it was: it is the next thing to happen. */
+static bool           g_owed_trap;
+static bool           g_user_tf;         /* the program's own trap flag */
+static bool           g_our_tf;          /* the one in the CPU is ours, theirs or not */
+static uint64_t       g_step_from;       /* the instruction a single step runs */
 static uint32_t       g_over_pid;
 static uint64_t       g_over_rip;
 
@@ -141,6 +151,7 @@ void machine_set_position(uint64_t epoch, uint64_t step) {
     preempt_disarm();
     g_pm_stepping = false;
     g_over_pid = 0;
+    g_owed_trap = false;
     if (step == 0) {
         g_trace = 0;
         g_trace_bad = false;
@@ -244,6 +255,45 @@ void machine_clear_hwbps(void) {
     g_hwbp_armed = false;
 }
 
+static void enable_slot(int slot, int bp, uint64_t addr, uint64_t* dr7) {
+    const machine_hwbp_t* b = &g_hwbp[bp];
+    uint64_t rw = b->kind & 3;
+    uint64_t ln = b->len == 8 ? 2 : b->len == 4 ? 3 : b->len == 2 ? 1 : 0;
+    if (rw == 0) ln = 0;
+    write_dr(slot, addr);
+    *dr7 |= (1ULL << (slot * 2));                      /* local enable */
+    *dr7 |= (rw | (ln << 2)) << (16 + slot * 4);
+    g_dr_enabled |= 1ULL << slot;
+    g_dr_bp[slot] = bp;
+    g_dr_addr[slot] = addr;
+}
+
+/* Watched memory that is shared changes through its other mappings too, this
+ * process's or another's: they get the slots that are left. */
+static void watch_aliases(const process_t* p, uint64_t* dr7) {
+    int slot = 0;
+    for (int i = 0; i < MACHINE_MAX_HWBP; i++) {
+        const machine_hwbp_t* b = &g_hwbp[i];
+        if (!b->active || !(b->kind & 3) || !b->pid) continue;
+        const process_t* of = proc_by_pid(b->pid);
+        uint64_t a;
+        for (uint32_t n = 0; of && (a = files_shared_alias(of->address_space, b->addr, p->address_space, n)); n++) {
+            while (slot < MACHINE_MAX_HWBP && (g_dr_enabled & (1ULL << slot))) slot++;
+            if (slot == MACHINE_MAX_HWBP) return;
+            enable_slot(slot, i, a, dr7);
+        }
+    }
+}
+
+/* The breakpoints whose slots DR6 reports. */
+static uint64_t hit_bps(uint64_t dr6) {
+    uint64_t r = dr6 & ~0xFULL;
+    for (int i = 0; i < MACHINE_MAX_HWBP; i++) {
+        if (dr6 & (1ULL << i)) r |= 1ULL << g_dr_bp[i];
+    }
+    return r;
+}
+
 /* Program DR0-3/DR7 for the process about to run (breakpoints are per pid),
  * and the armed preemption point (#245) in a slot the debugger leaves free. */
 static void load_hwbps(const process_t* p) {
@@ -264,14 +314,9 @@ static void load_hwbps(const process_t* p) {
         for (int i = 0; i < MACHINE_MAX_HWBP; i++) {
             const machine_hwbp_t* b = &g_hwbp[i];
             if (!g_hwbp_armed || !b->active || (b->pid && p && b->pid != p->tgid)) continue;
-            write_dr(i, b->addr);
-            uint64_t rw = b->kind & 3;
-            uint64_t ln = b->len == 8 ? 2 : b->len == 4 ? 3 : b->len == 2 ? 1 : 0;
-            if (rw == 0) ln = 0;
-            dr7 |= (1ULL << (i * 2));                  /* local enable */
-            dr7 |= (rw | (ln << 2)) << (16 + i * 4);
-            g_dr_enabled |= 1ULL << i;
+            enable_slot(i, i, b->addr, &dr7);
         }
+        if (g_hwbp_armed && p) watch_aliases(p, &dr7);
     }
     uint64_t rip;
     if (g_mode == MACHINE_REPLAY && preempt_armed_for(p, &rip)) {
@@ -289,12 +334,14 @@ static void load_hwbps(const process_t* p) {
 }
 
 static void step_over(trap_frame_t* f) {
+    g_step_from = f->rip;
     f->rflags |= RFLAGS_RF;
     if (!g_rf_per_block) {
         g_rf_over = true;
         return;
     }
     f->rflags |= RFLAGS_TF;
+    g_our_tf = true;
     g_stepping_over = true;
 }
 
@@ -320,6 +367,8 @@ void machine_load_segment_bases(process_t* p) {
     wrmsr(MSR_GS_BASE, proc_arch(p)->gs_base);
     g_seg_owner = p;
 }
+
+void machine_segments_changed(const process_t* p) { if (g_seg_owner == p) g_seg_owner = 0; }
 
 static void fpu_switch_to(process_t* p) {
     if (g_fpu_owner == p) return;
@@ -352,6 +401,9 @@ static trap_frame_t* frame_slot(void) {
 /* Load the current process's registers into `f` and its address space. */
 static void load_current(trap_frame_t* f) {
     ctx_to_frame(&g_cur->context, f);
+    g_user_tf = (f->rflags & RFLAGS_TF) != 0;
+    g_our_tf = false;
+    g_step_from = f->rip;
     fpu_switch_to(g_cur);
     if (g_seg_owner != g_cur) machine_load_segment_bases(g_cur);
     vmm_switch_address_space(g_cur->address_space);
@@ -367,7 +419,10 @@ static void load_current(trap_frame_t* f) {
         if (f->rip == g_over_rip && !armed_here) step_over(f);
         g_over_pid = 0;
     }
-    if (g_stepping || g_pm_stepping) f->rflags |= RFLAGS_TF;
+    if (g_stepping || g_pm_stepping || ptrace_stepping(g_cur)) {
+        f->rflags |= RFLAGS_TF;
+        g_our_tf = true;
+    }
 }
 
 /* Inside machine_enter: machine_exit returns to the monitor stack. */
@@ -408,6 +463,7 @@ void machine_stop_diverged(void) {
  * its own children go to pid 1, or are destroyed if no one can reap them. */
 static void end_process(process_t* p, uint32_t status) {
     tt_before_process_exit(p);
+    ptrace_tracer_gone(p);
     process_t* init = proc_by_pid(1);
     bool init_reaps = init && init != p && init->state != PROCESS_STATE_ZOMBIE;
     for (uint32_t i = 0; i < proc_count();) {
@@ -425,7 +481,10 @@ static void end_process(process_t* p, uint32_t status) {
     if (next == p) next = 0;
     if (g_cur == p) g_cur = next;
     process_t* parent = p->ppid ? proc_by_pid((uint32_t)p->ppid) : 0;
-    if (!parent || parent->state == PROCESS_STATE_ZOMBIE) {
+    process_t* tracer = ptrace_tracer(p) ? proc_by_pid(ptrace_tracer(p)) : 0;
+    if (parent && parent->state == PROCESS_STATE_ZOMBIE) parent = 0;
+    if (tracer && tracer->state == PROCESS_STATE_ZOMBIE) tracer = 0;
+    if (!parent && !tracer) {
         proc_destroy(p);
         return;
     }
@@ -441,10 +500,11 @@ static void end_process(process_t* p, uint32_t status) {
     p->wait_obj = 0;
     p->wait_deadline = 0;
     p->wait_aux = 0;
+    uint64_t pid = (uint64_t)p->pid;
     pctl_child_exited(p);
-    /* The parent hears of it (default: ignored). */
-    ksig_send(parent, SIG_SIGCHLD, (status & 0x7F) ? 2 /* CLD_KILLED */ : 1 /* CLD_EXITED */,
-              (uint64_t)p->pid);
+    /* The parent, or first its tracer, hears of it (default: ignored). */
+    ksig_send(tracer ? tracer : parent, SIG_SIGCHLD, (status & 0x7F) ? 2 /* CLD_KILLED */ : 1 /* CLD_EXITED */,
+              pid);
 }
 
 /* ---- Thread groups (#251) ---- */
@@ -465,6 +525,7 @@ static uint32_t running_threads(uint32_t tgid) {
 
 /* Remove a thread that is not its group's leader. */
 static void drop_thread(process_t* t) {
+    ptrace_tracer_gone(t);
     if (g_cur == t) {
         process_t* next = proc_next_ready(t);
         g_cur = next == t ? 0 : next;
@@ -480,7 +541,9 @@ static void end_group(process_t* p, uint32_t status) {
         process_t* t = proc_at(i);
         if (t->tgid == p->tgid && t != leader) {
             if (g_cur == t) g_cur = leader;   /* end_process moves past the leader */
+            ptrace_tracer_gone(t);
             proc_destroy(t);
+            i = 0;
             continue;
         }
         i++;
@@ -527,13 +590,21 @@ static uint32_t fault_signal(int32_t* code, uint64_t* addr) {
     switch (g_pending.vector) {
     case 0:  *code = 1; *addr = rip; return SIG_SIGFPE;          /* #DE: FPE_INTDIV */
     case 16: case 19: *code = 0; *addr = rip; return SIG_SIGFPE; /* #MF, #XM */
-    case 1: case 3: return SIG_SIGTRAP;                          /* #DB, int3 */
+    case 1: *code = 2; *addr = rip; return SIG_SIGTRAP;          /* #DB: TRAP_TRACE */
+    case 3: return SIG_SIGTRAP;                                  /* int3 */
     case 6:  *code = 2; *addr = rip; return SIG_SIGILL;          /* #UD: ILL_ILLOPN */
     case 17: *code = 1; return SIG_SIGBUS;                       /* #AC: BUS_ADRALN */
-    case VEC_PAGE_FAULT:
+    case VEC_PAGE_FAULT: {
+        vm_region_t* r = g_cur ? vmm_find_region(g_cur->address_space, g_pending.cr2) : 0;
+        if (r && files_shared_region(r) && !(g_pending.error & 1) && vm_zero_backed(g_cur->address_space, g_pending.cr2)) {
+            *code = 2;                                           /* past the end of the file: BUS_ADRERR */
+            *addr = g_pending.cr2;
+            return SIG_SIGBUS;
+        }
         *code = (g_pending.error & 1) ? 2 : 1;                   /* SEGV_ACCERR, SEGV_MAPERR */
         *addr = g_pending.cr2;
         return SIG_SIGSEGV;
+    }
     default: return SIG_SIGSEGV;                                 /* #GP and the rest */
     }
 }
@@ -590,8 +661,16 @@ static bool any_deadline(void) {
 
 #define WAKE_SIGTIMER 2               /* kio_event nr: a signal timer fired */
 static uint64_t g_wake_step;
+/* Wakes at an entry and while the machine idles before it carry the same step:
+ * the top byte of the event's argument tells the rounds apart. 0 is the entry,
+ * then one for each time the idle machine found something to run. A replay that
+ * took a later round's wake early would run another process first. */
+#define WAKE_ROUND 56
+#define WAKE_ARG   ((1ULL << WAKE_ROUND) - 1)
+static uint64_t g_wake_round, g_idle_rounds;
 static void journal_timer(uint32_t pid, uint32_t index) {
-    kio_event(IOREC_DEVICE, WAKE_SIGTIMER, (uint64_t)pid | ((uint64_t)index << 32), g_wake_step);
+    kio_event(IOREC_DEVICE, WAKE_SIGTIMER, (uint64_t)pid | ((uint64_t)index << 32) | g_wake_round << WAKE_ROUND,
+              g_wake_step);
 }
 
 static bool any_blocked(void) {
@@ -606,6 +685,7 @@ static bool any_blocked(void) {
  * this step, in their order. `idle`: called while the machine waits for a
  * wake, before the entry `step` (console input is told apart by it). */
 static void deliver_wakes(uint64_t step, bool idle) {
+    g_wake_round = idle ? (g_idle_rounds & 0x7F) + 1 : 0;
     if (g_mode == MACHINE_LIVE) {
         if (any_deadline()) {
             uint64_t now = clock_now_unrecorded();
@@ -613,7 +693,7 @@ static void deliver_wakes(uint64_t step, bool idle) {
             for (uint32_t i = 0; i < proc_count(); i++) {
                 process_t* p = proc_at(i);
                 if (p->state != PROCESS_STATE_BLOCKED || !p->wait_deadline || p->wait_deadline > now) continue;
-                kio_event(IOREC_DEVICE, WAKE_TIMER, (uint64_t)p->pid, step);
+                kio_event(IOREC_DEVICE, WAKE_TIMER, (uint64_t)p->pid | g_wake_round << WAKE_ROUND, step);
                 wake_timed_out(p);
             }
             g_wake_step = step;
@@ -627,7 +707,9 @@ static void deliver_wakes(uint64_t step, bool idle) {
     uint32_t nr;
     uint64_t arg;
     for (;;) {
-        if (kio_event_next(IOREC_DEVICE, step, &nr, &arg)) {
+        if (kio_record_peek(IOREC_DEVICE, step, &arg) && arg >> WAKE_ROUND == g_wake_round &&
+            kio_event_next(IOREC_DEVICE, step, &nr, &arg)) {
+            arg &= WAKE_ARG;
             process_t* p = proc_by_pid((uint32_t)arg);
             if (nr == WAKE_SIGTIMER && p) {
                 ksig_fire(p, (uint32_t)(arg >> 32));
@@ -684,9 +766,12 @@ static bool idle_until_wake(void) {
 
 /* Choose the process to run next, idling if they all wait. False (with
  * g_pick_stop) when the machine must stop instead. */
+static bool g_waited;                  /* during this entry nothing could run */
+
 static bool pick_next(void) {
     if (!g_cur) g_cur = proc_next_ready(0);
     while (!g_cur) {
+        g_waited = true;
         if (!any_blocked()) {
             g_pick_stop = STOP_IDLE;
             return false;
@@ -706,6 +791,7 @@ static bool pick_next(void) {
             }
         }
         g_cur = proc_next_ready(0);
+        g_idle_rounds++;
     }
     return true;
 }
@@ -790,7 +876,7 @@ static emul_t emulated_insn(process_t* p, uint64_t* len) {
 static void emulate(process_t* p, emul_t kind, uint64_t len) {
     process_context_t* c = &p->context;
     if (g_mode == MACHINE_LIVE) {
-        clock_emul_begin((uint32_t)p->pid, g_entered_tsc, kind == EMUL_CPUID);
+        clock_enter(p, g_entered_tsc, kind == EMUL_CPUID ? CLOCK_CPUID : CLOCK_READ);
         g_emulated = kind;
     }
     if (kind == EMUL_CPUID) {
@@ -852,6 +938,8 @@ static after_t handle_entry(void) {
     process_context_t* c = &p->context;
 
     if (g_pending.vector == VEC_LINUX_SYSCALL) {
+        if (ptrace_call_enter(p, c->rax)) return AFTER_SWITCHED;
+        ptrace_insn_done(p);
         return linux_syscall(p) == LX_SWITCHED ? AFTER_SWITCHED : AFTER_CONTINUE;
     }
     if (g_pending.vector == VEC_TIMER) return AFTER_CONTINUE;   /* a preemption point (#245) */
@@ -860,6 +948,7 @@ static after_t handle_entry(void) {
         emul_t kind = emulated_insn(p, &len);
         if (kind != EMUL_NONE) {
             emulate(p, kind, len);
+            ptrace_insn_done(p);
             return AFTER_CONTINUE;
         }
         /* A fault: the signal it raises, for a handler, or the process
@@ -936,6 +1025,10 @@ static uint32_t g_stop_signal;
  * no handler. */
 static bool deliver_signals(void) {
     while (g_cur) {
+        if (ptrace_before_user(g_cur)) {
+            if (!pick_next()) return false;
+            continue;
+        }
         uint32_t sig = 0;
         ksig_result_t r = ksig_deliver(g_cur, &sig);
         if (r == KSIG_NONE || r == KSIG_DELIVERED) return true;
@@ -990,6 +1083,7 @@ static bool start_segment(void) {
 
 static bool complete_entry(void) {
     uint64_t step = g_step;
+    g_idle_rounds = 0;
     deliver_wakes(step, false);           /* before the entry: same order in a replay */
     trace_entry(step);
     if (!g_diverged && handle_entry() == AFTER_CONTINUE && g_cur) preempt_decision(step);
@@ -1059,12 +1153,25 @@ static void preemption_entry(void) {
     g_pending.cr2 = 0;
     g_insn = 0;
     g_at_entry = true;
+    preempt_take_flags(&g_cur->context);
     preempt_disarm();
     g_pm_stepping = false;
     if (g_bp_reported && g_bp_rip == g_cur->context.rip) {
         g_over_pid = (uint32_t)g_cur->pid;
         g_over_rip = g_bp_rip;
     }
+}
+
+/* Replay stopped inside a segment after the instruction whose trap ends it. */
+static bool entry_at_owed_trap(void) {
+    g_owed_trap = false;
+    g_pending.vector = VEC_DEBUG;
+    g_pending.error = 0;
+    g_pending.cr2 = 0;
+    g_insn = 0;
+    g_at_entry = true;
+    if (g_entry_hook) g_entry_hook(g_entry_hook_ctx, g_step);
+    return !stop_at_entry();
 }
 
 /* Replay stopped inside a segment exactly at the armed preemption point: the
@@ -1133,7 +1240,9 @@ void machine_resume(void) {
     }
     if (!g_at_entry) {
         uint64_t rip;
-        if (g_mode == MACHINE_REPLAY && preempt_armed_for(g_cur, &rip) && g_cur->context.rip == rip &&
+        if (g_owed_trap) {
+            if (!entry_at_owed_trap()) return;
+        } else if (g_mode == MACHINE_REPLAY && preempt_armed_for(g_cur, &rip) && g_cur->context.rip == rip &&
             preempt_check(g_cur, &g_cur->context) == PM_MATCH) {
             /* Stopped exactly at the recorded preemption point: it is the
              * entry (#245), handled below. */
@@ -1219,13 +1328,33 @@ static void kernel_trap(trap_frame_t* f) {
 static void save_segment_state(const trap_frame_t* f) {
     ctx_from_frame(&g_cur->context, f);
     g_cur->context.rflags &= ~(RFLAGS_TF | RFLAGS_RF);
+    if (g_user_tf) g_cur->context.rflags |= RFLAGS_TF;      /* the program's stays */
+}
+
+/* Is this #DB the program's own, an entry in the recording too? A step for its
+ * tracer is. So is every #DB while no one here single-steps: its trap flag, or
+ * int1. While we do, its flag is followed through POPF, which sets it. */
+static bool program_trap(const trap_frame_t* f, uint64_t dr6) {
+    uint8_t op = 0;
+    if (!(dr6 & 0x400F)) return uaccess_read(g_cur->address_space, f->rip - 1, &op, 1) && op == 0xF1;
+    if (!(dr6 & (1ULL << 14))) return false;
+    if (ptrace_stepping(g_cur)) return true;
+    if (!g_our_tf) return true;
+    bool own = g_user_tf;
+    uint64_t flags = 0;
+    uaccess_read(g_cur->address_space, g_step_from, &op, 1);
+    if (op == 0x9D && f->rip == g_step_from + 1 && uaccess_read(g_cur->address_space, f->rsp - 8, &flags, 8)) {
+        g_user_tf = (flags & RFLAGS_TF) != 0;
+    }
+    g_step_from = f->rip;
+    return own;
 }
 
 /* #DB from user mode during replay: single-step counting, a hardware
- * breakpoint or watchpoint (#228), or the armed preemption point (#245).
- * True when that point matched: the interrupted instruction becomes the
- * entry it was in the recording. */
-static bool on_debug(trap_frame_t* f) {
+ * breakpoint or watchpoint (#228), the armed preemption point (#245), or the
+ * program's own. */
+typedef enum { DB_RESUME, DB_POINT, DB_PROGRAM } on_debug_t;
+static on_debug_t on_debug(trap_frame_t* f) {
     uint64_t raw = read_dr6();
     write_dr(6, 0);
     bool stepped = (raw & (1ULL << 14)) != 0;
@@ -1233,6 +1362,7 @@ static bool on_debug(trap_frame_t* f) {
     /* Only enabled breakpoints count: B0-B3 may report matches that DR7
      * does not enable (Intel SDM 17.2.3). */
     uint64_t dr6 = (raw & ~0xFULL) | (raw & g_dr_enabled);
+    g_owed_trap = program_trap(f, raw);
     bool skip = false;
     if (stepped) {
         g_stepping_over = false;
@@ -1248,8 +1378,9 @@ static bool on_debug(trap_frame_t* f) {
          * is set again (writing its address register), and would report it
          * with every later single step. */
         for (int i = 0; i < MACHINE_MAX_HWBP; i++) {
-            if (dr6 & (1ULL << i)) write_dr(i, g_hwbp[i].addr);
+            if (dr6 & (1ULL << i)) write_dr(i, g_dr_addr[i]);
         }
+        dr6 = hit_bps(dr6);
         g_seg_hits++;
         g_bp_reported = true;
         g_bp_rip = f->rip;
@@ -1274,6 +1405,10 @@ target_check:
         stop_here(STOP_TARGET, 0);
         machine_exit();
     }
+    if (g_owed_trap) {
+        g_owed_trap = false;
+        return DB_PROGRAM;
+    }
     uint64_t rip;
     bool armed = preempt_armed_for(g_cur, &rip);
     if (pm_hit && g_pm_moved) {
@@ -1296,7 +1431,7 @@ target_check:
             f->rdi = c.rdi;
             if (done) v = preempt_check(g_cur, &c);
         }
-        if (v == PM_MATCH) return true;
+        if (v == PM_MATCH) return DB_POINT;
         if (preempt_cycled()) {
             /* Looping where the point cannot be reached: the replay has left
              * the recording. Verifying, the point is taken here, as at an
@@ -1305,7 +1440,7 @@ target_check:
                 stop_here(STOP_DIVERGED, 0);
                 machine_exit();
             }
-            return true;
+            return DB_POINT;
         }
         uint32_t len;
         if (v == PM_NO && g_pm_slot >= 0 && (len = preempt_rep_len(g_cur, rip)) != 0) {
@@ -1318,9 +1453,10 @@ target_check:
         }
     }
     if (skip) step_over(f);
-    if (g_stepping || g_pm_stepping || g_stepping_over) f->rflags |= RFLAGS_TF;
+    g_our_tf = g_stepping || g_pm_stepping || g_stepping_over;
+    if (g_our_tf || g_user_tf) f->rflags |= RFLAGS_TF;
     else f->rflags &= ~RFLAGS_TF;
-    return false;
+    return DB_RESUME;
 }
 
 /* Replay: f is exactly at the armed preemption point (#245). */
@@ -1352,7 +1488,7 @@ void trap_dispatch(trap_frame_t* f) {
         if (!from_user) return;
         if (!async_entry_wanted()) {
             if (g_mode != MACHINE_REPLAY || !preemption_point_here(f)) {
-                clock_emul_interrupted(entered);
+                clock_interrupted(entered);
                 return;
             }
             irq_at_point = true;
@@ -1369,11 +1505,15 @@ void trap_dispatch(trap_frame_t* f) {
          * delivers a second one at the first instruction of the handler for
          * the first. DR6 already holds both causes for that handler, so return
          * without touching it. */
-        if (f->vector == VEC_DEBUG) return;
+        if (f->vector == VEC_DEBUG) {
+            cpu_int1_probe_trap(f);
+            return;
+        }
         if (cpu_msr_probe_recover(f)) return;
         kernel_trap(f);
     }
 
+    if (!g_our_tf) g_user_tf = (f->rflags & RFLAGS_TF) != 0;
     bool preempted = irq_at_point;
     bool handled = false;
     if (f->vector == VEC_PAGE_FAULT && (f->error & 0x3) == 0x3) {
@@ -1392,23 +1532,28 @@ void trap_dispatch(trap_frame_t* f) {
         /* The faulting instruction runs again, but a recording may have been
          * preempted in between, with the page in place (#245). */
         if (!preemption_point_here(f)) {
-            clock_emul_interrupted(entered);
+            clock_interrupted(entered);
             return;
         }
         preempted = true;
     }
+    if (f->vector == VEC_DEBUG && cpu_int1_stays() && !(read_dr6() & 0x400F)) {
+        uint8_t op = 0;
+        if (uaccess_read(g_cur->address_space, f->rip, &op, 1) && op == 0xF1) f->rip++;
+    }
     if (f->vector == VEC_DEBUG && g_mode == MACHINE_REPLAY) {
-        if (!on_debug(f)) return;
-        preempted = true;          /* the recorded preemption point (#245) */
+        on_debug_t d = on_debug(f);
+        if (d == DB_RESUME) return;
+        preempted = d == DB_POINT; /* the recorded preemption point (#245) */
     }
 
     /* A kernel entry: one step of the machine. */
     g_entered_tsc = entered;
     const process_t* before = g_cur;
     g_emulated = EMUL_NONE;
-    ctx_from_frame(&g_cur->context, f);
-    g_cur->context.rflags &= ~(RFLAGS_TF | RFLAGS_RF);
-    if (vector == VEC_LINUX_SYSCALL && (g_stepping || g_stepping_over || g_pm_stepping)) {
+    g_waited = false;
+    save_segment_state(f);
+    if (vector == VEC_LINUX_SYSCALL && (g_stepping || g_stepping_over || g_pm_stepping || ptrace_stepping(g_cur))) {
         /* SYSCALL saved RFLAGS in r11, with the trap flag a debugger's or
          * a preemption point's single step set: not the program's. */
         g_cur->context.r11 &= ~(RFLAGS_TF | RFLAGS_RF);
@@ -1429,6 +1574,7 @@ void trap_dispatch(trap_frame_t* f) {
          * the epoch's last step. */
         if (vector == VEC_TIMER && !g_norecord) preempt_record(g_cur, g_step);
         tt_on_live_entry();        /* keyframes and writeback happen here */
+        if (vector == VEC_LINUX_SYSCALL) clock_enter(g_cur, entered, CLOCK_CALL);
     } else {
         uint64_t pm_step;
         if (preempted) {
@@ -1464,7 +1610,9 @@ void trap_dispatch(trap_frame_t* f) {
     if (!take_points_at_start()) machine_exit();
     load_current(f);
     if (g_mode != MACHINE_LIVE) return;
-    if (g_emulated != EMUL_NONE) clock_emul_end((uint32_t)g_cur->pid, g_emulated == EMUL_CPUID);
-    else if (vector == VEC_TIMER && g_cur == before) clock_emul_interrupted(entered);   /* a keyframe, say */
-    else clock_emul_break(vec_is_syscall(vector));
+    if (g_cur != before || g_waited) clock_break();
+    else if (g_emulated != EMUL_NONE) clock_leave(g_cur, g_emulated == EMUL_CPUID ? CLOCK_CPUID : CLOCK_READ);
+    else if (vector == VEC_LINUX_SYSCALL) clock_leave(g_cur, CLOCK_CALL);
+    else if (vector == VEC_TIMER) clock_interrupted(entered);   /* a keyframe, say */
+    else clock_break();
 }

@@ -212,6 +212,7 @@ uint64_t machine_device_write(uint32_t device, const void* buf, uint64_t len);
 #define WAIT_GROUP  7         /* a thread group's leader whose own thread exited (#251) */
 #define WAIT_PIPE   8         /* a pipe read or write (#249) */
 #define WAIT_NET    9         /* a socket call (#253) */
+#define WAIT_TRACE  10        /* stopped for its tracer (core/ptrace.h); no signal wakes it */
 void machine_block(process_t* p, uint32_t reason, uint64_t obj, uint64_t deadline_ns);
 /* Make a blocked process runnable; its system call returns `ret`. */
 void machine_wake(process_t* p, int64_t ret);
@@ -223,6 +224,8 @@ void machine_yield(process_t* p);
 
 /* Load p's FS/GS base into the MSRs (#238). */
 void machine_load_segment_bases(process_t* p);
+/* p's FS or GS base was changed from outside: load it when p runs. */
+void       machine_segments_changed(const process_t* p);
 
 /* Terminate a process, all of its threads (fault or break handled, exit,
  * exit_group). */

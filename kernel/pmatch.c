@@ -181,8 +181,8 @@ static bool regs_equal(const pm_record_t* r, const pm_state_t* s, uint64_t ignor
         if (ignore & (1ULL << i)) continue;
         uint64_t a = r->regs[i], b = s->regs[i];
         if (i == PM_RFLAGS) {
-            a &= PM_RFLAGS_MASK;
-            b &= PM_RFLAGS_MASK;
+            a &= PM_RFLAGS_MATCH;
+            b &= PM_RFLAGS_MATCH;
         }
         if (a != b) return false;
     }

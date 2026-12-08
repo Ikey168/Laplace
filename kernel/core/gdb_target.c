@@ -21,6 +21,7 @@
 #include "core/timetravel.h"
 #include "core/machine.h"
 #include "core/proc.h"
+#include "core/files.h"
 #include "core/mm.h"
 #include "core/console.h"
 #include "core/fpu.h"
@@ -258,24 +259,26 @@ static int op_libraries(void* c, uint32_t pid, char* out, uint32_t cap) {
 }
 
 #define MAX_OPEN_IMAGES 16
-static const lp_image_t* g_open_images[MAX_OPEN_IMAGES];
+static lp_image_t g_open_images[MAX_OPEN_IMAGES];   /* end 0: free */
 
 static int op_file_open(void* c, const char* path) {
     (void)c;
+    int h = 0;
+    while (h < MAX_OPEN_IMAGES && g_open_images[h].end) h++;
+    if (h == MAX_OPEN_IMAGES) return -1;
+    /* What a process runs, whether its file still has that name or not. */
+    for (uint32_t i = 0; i < proc_count(); i++) {
+        if (files_exe_image(proc_at(i), path, &g_open_images[h])) return h;
+    }
     const lp_image_t* img = proc_find_image(path);
     if (!img && path[0] == '/') img = proc_find_image(path + 1);   /* embedded programs */
     if (!img) return -1;
-    for (int i = 0; i < MAX_OPEN_IMAGES; i++) {
-        if (!g_open_images[i]) {
-            g_open_images[i] = img;
-            return i;
-        }
-    }
-    return -1;
+    g_open_images[h] = *img;             /* files_find_image's are for the moment */
+    return h;
 }
 
 static const lp_image_t* open_image(int h) {
-    return h >= 0 && h < MAX_OPEN_IMAGES ? g_open_images[h] : 0;
+    return h >= 0 && h < MAX_OPEN_IMAGES && g_open_images[h].end ? &g_open_images[h] : 0;
 }
 
 static int64_t op_file_size(void* c, int h) {
@@ -291,13 +294,12 @@ static int op_file_pread(void* c, int h, uint64_t off, uint8_t* buf, uint32_t le
     uint64_t size = (uint64_t)(img->end - img->start);
     if (off >= size) return 0;
     if (len > size - off) len = (uint32_t)(size - off);
-    for (uint32_t i = 0; i < len; i++) buf[i] = img->start[off + i];
-    return (int)len;
+    return proc_image_read(img, off, buf, len) ? (int)len : -1;
 }
 
 static void op_file_close(void* c, int h) {
     (void)c;
-    if (h >= 0 && h < MAX_OPEN_IMAGES) g_open_images[h] = 0;
+    if (h >= 0 && h < MAX_OPEN_IMAGES) memset(&g_open_images[h], 0, sizeof(g_open_images[h]));
 }
 
 static int op_read_mem(void* c, uint32_t tid, uint64_t addr, uint8_t* buf, uint32_t len) {

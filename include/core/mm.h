@@ -85,5 +85,6 @@ void vmm_for_each_pte(vm_space_t* space, vmm_pte_fn fn, void* ctx);
 
 bool uaccess_read(vm_space_t* space, uint64_t uaddr, void* dst, uint64_t len);
 bool uaccess_write(vm_space_t* space, uint64_t uaddr, const void* src, uint64_t len);
+bool uaccess_poke(vm_space_t* space, uint64_t uaddr, const void* src, uint64_t len);
 
 #endif /* CORE_MM_H */

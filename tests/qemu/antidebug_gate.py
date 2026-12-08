@@ -10,8 +10,9 @@
    makes that a failure) unpacks itself, runs, and replays byte-exact, and MCP's
    watch_last_write goes from its zeroed config to the store that decrypted it.
 
-Timing is checked by medians: a few reads in a hundred are still slow, and under
-TCG so is the first, whose code QEMU has not translated yet.
+Short runs of code are timed a thousand times each: the first reading, the median,
+and all but a few of the rest must look as they do on a CPU. A handful may not:
+the machine's host can take the CPU away, as Linux can.
 """
 
 import os
@@ -28,18 +29,27 @@ from targets_gate import ROOT, check, field
 def boot(append, accel, initrd=None):
     args = tg.qemu_args(initrd, append + " selftest exit", "512M") + accel
     args += ["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-serial", "stdio", "-serial", "null", "-serial", "null"]
-    r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=900)
-    return r.stdout.decode(errors="replace").replace("\r", "")
+    try:
+        text = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                              timeout=900).stdout
+    except subprocess.TimeoutExpired as e:
+        text = e.stdout or b""
+        print("  timed out; its last lines:", flush=True)
+        for line in text.decode(errors="replace").splitlines()[-12:]:
+            print("    " + line, flush=True)
+    return text.decode(errors="replace").replace("\r", "")
 
 
 def gate_probe(name, accel):
     out = boot("run=musl_antidebug interval=20 keyframes=64", accel)
-    tg.show(name, out, r"^(rdtsc|cpuid|clock|wait|ptrace|proc|memfd):|selftest: (verify rc|first divergence)")
-    for insn in ("rdtsc", "cpuid"):
-        m = re.search(insn + r": first \d+, min (\d+), median (\d+)", out)
-        check(m is not None and int(m.group(1)) > 0 and int(m.group(2)) < 1000,
-              f"{name}: timing {insn} shows no trap (median under 1000 cycles)")
-    for what, n in (("clock", 1), ("wait", 1), ("ptrace", 6), ("proc", 4), ("memfd", 4)):
+    tg.show(name, out, r"^(rdtsc|cpuid|called|loop|getppid|late|work|clock|wait|ptrace|proc|memfd):|selftest: (verify rc|first divergence)")
+    for what, most in (("rdtsc", 200), ("cpuid", 400), ("called", 200), ("loop", 200), ("getppid", 2000), ("late", 200)):
+        m = re.search(what + r": first (\d+), min (\d+), median (\d+), p99 (\d+), .*; (\d+) of 1000 over 1000", out)
+        v = [int(x) for x in m.groups()] if m else [0] * 5
+        first = v[0] < most or what == "getppid"      # the first call of a function is slow on Linux too
+        check(m is not None and v[1] > 0 and first and v[2] < most and v[3] < 2 * most and (v[4] < 10 or what == "getppid"),
+              f"{name}: timing {what} shows no recorder (first {v[0]}, median {v[2]}, p99 {v[3]}; {v[4]} slow)")
+    for what, n in (("work", 1), ("clock", 1), ("wait", 1), ("ptrace", 6), ("proc", 4), ("memfd", 4)):
         lines = "\n".join(re.findall(rf"(?m)^{what}: .*$", out))
         check(len(re.findall(r"\byes\b", lines)) == n and "NO" not in lines, f"{name}: {what} as on Linux")
     check(re.search(r"selftest: verify rc=0: [0-9]+ epochs replayed, 0 diverged", out) is not None,

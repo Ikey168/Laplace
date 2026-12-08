@@ -31,6 +31,7 @@ typedef struct {
     const uint8_t* start;
     const uint8_t* end;
     bool           linux_abi;
+    uint32_t       ino;              /* a file's: its bytes are at start, or if that is 0 in pages */
 } lp_image_t;
 
 const lp_image_t* proc_find_image(const char* name);
@@ -80,6 +81,8 @@ uint32_t proc_live_count(void);
  * failure p is unchanged. Returns 0 or -errno. */
 int      proc_exec(process_t* p, const lp_image_t* image, uint32_t argc, const char* const* argv,
                    uint32_t envc, const char* const* envp);
+/* Bytes of an image. False past its end. */
+bool     proc_image_read(const lp_image_t* image, uint64_t off, void* buf, uint64_t len);
 
 /* Build an empty process with a given pid (restore path). */
 process_t* proc_alloc(uint32_t pid, const char* name);
@@ -97,8 +100,17 @@ typedef struct {
     uint64_t at_entry;
     uint64_t at_base;                /* the dynamic loader's, or 0 */
     uint32_t at_phnum;
-    uint32_t traced;                 /* PTRACE_TRACEME was called: its parent traces it */
-    uint8_t  reserved[56];
+    uint32_t tracer;                 /* ptrace: the thread that traces it (core/ptrace.h) */
+    uint64_t arg_start;              /* its arguments' strings, and the environment's after */
+    uint64_t arg_end;
+    uint64_t env_end;
+    uint32_t pt_flags;
+    uint32_t pt_stop;                /* what it stopped for: signal | event << 8 */
+    uint32_t pt_msg;                 /* PTRACE_GETEVENTMSG */
+    int32_t  orig_rax;               /* the last system call */
+    uint32_t interrupted;            /* a signal ended it: it may have to be made again */
+    uint32_t pt_pass;                /* a signal its tracer passed on: delivered next, no stop */
+    uint8_t  reserved[8];
     uint8_t  fpu[FPU_AREA_MAX];      /* 64-byte aligned: lp_arch_t is */
 } __attribute__((aligned(64))) lp_arch_t;
 

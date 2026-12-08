@@ -12,8 +12,8 @@
  * /dev/null, /dev/zero, /dev/urandom (journaled entropy), or an end of a
  * pipe (#249; a 16 KiB buffer, writes up to 4 KiB atomic).
  *
- * /proc has what programs read about processes: status, comm, maps, and the
- * exe link, under /proc/self and /proc/PID. Opening one takes its text then.
+ * /proc and /sys are core/procfs.h's. Opening one of their files takes its text
+ * then, opening a directory its entries.
  *
  * Blocking (#249): a read of an empty console or pipe, a write to a full
  * pipe, and poll/ppoll/select/pselect6 with nothing ready block the process.
@@ -61,15 +61,30 @@ void files_exec(process_t* p);
 bool files_syscall(process_t* p, uint64_t nr, int64_t* ret);
 #define FILES_SWITCHED INT64_MIN
 
-/* Writable shared file mappings, for files with no name (memfd_create): packers
- * unpack through one. The region has its own pages, kept in step with the file
- * for the process that mapped it: written back by msync, munmap, and before
- * that process reads or maps the file; its write()s reach the mapping. Other
- * processes do not see the mapping change, and a fork's child gets a private
- * copy. The region's name ties it to the file ("@", inode, address of the
- * file's start), so keyframes, splits, and merges carry it. */
-bool files_shared_region(const vm_region_t* r);
-void files_shared_sync(vm_space_t* s, uint64_t lo, uint64_t hi);
+/* Shared mappings (MAP_SHARED of a file, a memfd, or anonymous memory, which is
+ * a file with no name). Their pages are the file's own frames, so a store is at
+ * once in the file and in every other mapping, in this process and in others.
+ * Keyframes and checksums see them as the file's. The region's name ties it to
+ * the file ("@", inode, address of the file's start), so keyframes, forks,
+ * splits, and merges carry it, and the file lives while a region names it. */
+bool     files_shared_region(const vm_region_t* r);
+uint32_t files_shared_ino(const vm_region_t* r);
+/* The frame behind `va`, which gets one if it has none; 0 past the end of the
+ * file. write: it is about to change. */
+uint64_t files_shared_frame(const vm_region_t* r, uint64_t va, bool write);
+/* The file has a page of its own there, mapped or not (else a hole, or a seed
+ * file's bytes). */
+bool     files_shared_exists(const vm_region_t* r, uint64_t va);
+/* Read within one page without touching it. False past the end of the file. */
+bool     files_shared_read(const vm_region_t* r, uint64_t va, void* dst, uint64_t len);
+bool     files_shared_anon(vm_region_t* r);              /* back a new region with a new file */
+void     files_shared_moved(vm_region_t* to, const vm_region_t* from);
+void     files_shared_unmapped(uint32_t ino);            /* a region that named it is gone */
+void     files_space_gone(vm_space_t* s);                /* before the space is destroyed */
+/* Both addresses are the same byte of the same file. */
+bool     files_shared_same(vm_space_t* a, uint64_t va, vm_space_t* b, uint64_t vb);
+/* The n-th address in `s` that is the byte `va` is in `of`, or 0. */
+uint64_t files_shared_alias(vm_space_t* of, uint64_t va, vm_space_t* s, uint32_t n);
 
 /* Blocked reads, writes, and polls try again (the console got input). */
 void files_retry_waiters(void);
@@ -84,8 +99,33 @@ void files_poll_timed_out(process_t* p);
 /* The machine read the wall clock (journaled): file times follow it. */
 void files_note_time(uint64_t realtime_ns);
 
-/* A program image stored in the filesystem (an untouched seed file), for
- * run= and execve. */
+/* ---- Programs ---- */
+
+/* A program in the filesystem by its absolute path, for run= and the dynamic
+ * loader. Its bytes are read through proc_image_read. The result is good until
+ * the fourth call after this one: copy it to keep it. */
 const lp_image_t* files_find_image(const char* path);
+/* The file p runs, if p's program is called `path` (for the debuggers). */
+bool files_exe_image(const process_t* p, const char* path, lp_image_t* img);
+bool files_image_read(uint32_t ino, uint64_t off, void* buf, uint64_t len);
+
+/* The file execve or execveat names, relative to p's directory or `dirfd`:
+ * any regular file with an execute bit, a seed file, one made in the machine,
+ * or one with no name left (a memfd by /proc/self/fd/N, or by its descriptor
+ * with AT_EMPTY_PATH). 0 and the image, or -errno. */
+int64_t files_exec_image(process_t* p, int64_t dirfd, const char* path, uint64_t flags, lp_image_t* img);
+/* p now runs the file `ino` (0: a program embedded in the kernel): it stays,
+ * unlinked or not, while p does. */
+void files_set_exe(process_t* p, uint32_t ino);
+
+/* ---- For /proc (core/procfs.h) ---- */
+
+bool     files_fd_open(process_t* p, int32_t fd);
+uint32_t files_umask(process_t* p);
+void     files_cwd_path(process_t* p, char* out, uint32_t cap);
+/* `out` has 320 bytes. */
+void     files_exe_path(process_t* p, char* out);
+void     files_fd_path(process_t* p, int32_t fd, char* out);
+void     files_region_name(process_t* p, const vm_region_t* r, char* out, uint64_t* off, uint32_t* ino);
 
 #endif /* CORE_FILES_H */

@@ -291,7 +291,7 @@ int64_t memfs_read(memfs_t* fs, uint32_t ino, uint64_t off, void* buf, uint64_t 
     return (int64_t)len;
 }
 
-/* What a mapping stored past the end of the file (memfs_map_write) must not
+/* What a mapping stored past the end of the file (memfs_map_page) must not
  * appear in it when it grows. */
 static void zero_tail(memfs_t* fs, memfs_inode_t* n) {
     uint64_t idx = n->size / PAGE, in = n->size % PAGE;
@@ -347,18 +347,22 @@ int64_t memfs_map_read(memfs_t* fs, uint32_t ino, uint64_t off, void* buf, uint6
     return r;
 }
 
-int64_t memfs_map_write(memfs_t* fs, uint32_t ino, uint64_t off, const void* buf, uint64_t len) {
+uint64_t memfs_map_page(memfs_t* fs, uint32_t ino, uint64_t index, bool create, bool write) {
     memfs_inode_t* n = node(fs, ino);
-    if (!n) return -MEMFS_EBADF;
-    uint64_t size = n->size, end = (size + PAGE - 1) & ~(uint64_t)(PAGE - 1);
-    if (off >= end) return 0;
-    if (len > end - off) len = end - off;
-    int rc = unseed(fs, n);
-    if (rc < 0) return rc;
-    n->size = end;                              /* so the tail is kept, and the file does not grow */
-    int64_t w = memfs_write(fs, ino, off, buf, len);
-    n->size = size;
-    return w;
+    if (!n || n->type != MEMFS_REG || index >= (n->size + PAGE - 1) / PAGE) return 0;
+    bool have = !n->seeded && index < n->npages && n->pages[index];
+    if (!have) {
+        if (!create) return 0;
+        before_change(fs);
+        if (unseed(fs, n) < 0 || !ensure_pages(n, index + 1)) return 0;
+        if (!n->pages[index]) n->pages[index] = fs->env.page_alloc();
+        if (!n->pages[index]) return 0;
+    }
+    if (write) {
+        before_change(fs);
+        n->pages[index] &= ~MEMFS_PAGE_KNOWN;
+    }
+    return n->pages[index];
 }
 
 int memfs_truncate(memfs_t* fs, uint32_t ino, uint64_t size) {
@@ -475,9 +479,15 @@ int memfs_create(memfs_t* fs, uint32_t cwd, const char* path, uint16_t type, uin
     return 0;
 }
 
-int memfs_create_unnamed(memfs_t* fs, uint16_t mode, uint32_t* ino) {
+const char* memfs_label(memfs_t* fs, uint32_t ino) {
+    memfs_inode_t* n = node(fs, ino);
+    return n ? n->label : "";
+}
+
+int memfs_create_unnamed(memfs_t* fs, uint16_t mode, const char* label, uint32_t* ino) {
     uint32_t n = alloc_inode(fs, MEMFS_REG, mode);
     if (!n) return -MEMFS_ENOMEM;
+    for (uint32_t i = 0; label[i] && i < MEMFS_LABEL - 1; i++) fs->inodes[n].label[i] = label[i];
     *ino = n;                                  /* nlink 0: freed with its last open reference */
     return 0;
 }
@@ -605,6 +615,27 @@ int memfs_path(memfs_t* fs, uint32_t ino, char* buf, uint32_t cap) {
     uint32_t n = cap - 1 - pos;
     for (uint32_t k = 0; k <= n; k++) buf[k] = buf[pos + k];
     return (int)n;
+}
+
+int memfs_file_path(memfs_t* fs, uint32_t ino, char* buf, uint32_t cap) {
+    memfs_inode_t* n = node(fs, ino);
+    if (n && n->type == MEMFS_DIR) return memfs_path(fs, ino, buf, cap);
+    for (uint32_t d = 1; n && n->nlink && d < fs->ninodes; d++) {
+        memfs_inode_t* dir = &fs->inodes[d];
+        if (!dir->used || dir->type != MEMFS_DIR) continue;
+        for (uint32_t i = 0; i < dir->nents; i++) {
+            if (dir->ents[i].ino != ino) continue;
+            int len = memfs_path(fs, d, buf, cap);
+            if (len < 0) return len;
+            if (len > 1) buf[len++] = '/';
+            if ((uint32_t)len + dir->ents[i].len + 1 > cap) return -MEMFS_ENAMETOOLONG;
+            copy(buf + len, dir->ents[i].name, dir->ents[i].len);
+            len += dir->ents[i].len;
+            buf[len] = 0;
+            return len;
+        }
+    }
+    return -MEMFS_ENOENT;
 }
 
 /* ---- Seed image (cpio "newc") ---- */
@@ -786,6 +817,7 @@ void memfs_save(memfs_t* fs, ksf_writer_t* w) {
         ksf_put_u64(w, n->mtime_ns);
         ksf_put_u64(w, n->ctime_ns);
         ksf_put_u64(w, n->seed_off);
+        put(w, n->label, MEMFS_LABEL);                  /* v2 */
         ksf_put_u32(w, n->nents);
         for (uint32_t i = 0; i < n->nents; i++) {
             ksf_put_u32(w, n->ents[i].ino);
@@ -796,7 +828,7 @@ void memfs_save(memfs_t* fs, ksf_writer_t* w) {
 }
 
 int memfs_restore(memfs_t* fs, ksf_reader_t* r, uint32_t version) {
-    if (version != 1) return -MEMFS_EINVAL;
+    if (version < 1 || version > 2) return -MEMFS_EINVAL;
     uint32_t crc = ksf_get_u32(r);
     uint64_t len = ksf_get_u64(r);
     if (!r->ok || crc != fs->seed_crc || len != fs->seed_len) return -MEMFS_EXDEV;
@@ -829,6 +861,8 @@ int memfs_restore(memfs_t* fs, ksf_reader_t* r, uint32_t version) {
         n->mtime_ns = ksf_get_u64(r);
         n->ctime_ns = ksf_get_u64(r);
         n->seed_off = ksf_get_u64(r);
+        if (version >= 2) ksf_get(r, n->label, MEMFS_LABEL);
+        n->label[MEMFS_LABEL - 1] = 0;
         if (n->type < MEMFS_REG || n->type > MEMFS_LNK) return -MEMFS_EINVAL;
         if (n->seeded && (n->seed_off > fs->seed_len || n->size > fs->seed_len - n->seed_off)) {
             return -MEMFS_EINVAL;

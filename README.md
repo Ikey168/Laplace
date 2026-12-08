@@ -231,7 +231,9 @@ Everything in this table runs in the booted kernel and is exercised in CI
 | Files: a seed image, then a program's own files, in keyframes and checksums; unmodified Lua 5.4 runs a script from the image, writes a file and reads it back, and replays byte-exact; a recording refuses another seed | `tests/qemu/files_gate.sh` |
 | Inputs (clock reads, entropy, and later console and network) are one journaled record with payloads of any size: 10 MiB read in one epoch replays byte-exact; a replay whose input call differs from the recording stops at that step and is reported | `tests/qemu/input_gate.sh` |
 | Processes: 50 children fork (copy-on-write), exec, exit, and are reaped with their statuses; kill ends a child; rewinding between a fork and its exec shows both processes in gdb and MCP | `tests/qemu/proc_gate.sh` |
-| Programs that look for a debugger (timing `rdtsc` and `cpuid`, `ptrace` on themselves, `TracerPid`) see what they see on Linux without one, under TCG and KVM; a UPX-packed program unpacks itself through a memfd, replays byte-exact, and its wiped config is traced to the unpacked code that decrypted it | `tests/qemu/antidebug_gate.py` |
+| Programs that look for a debugger see what they see on Linux without one, under TCG and KVM: timing `rdtsc`, `cpuid`, and system calls, from the first reading on, `ptrace` on themselves, `TracerPid`; a UPX-packed program unpacks itself through a memfd, replays byte-exact, and its wiped config is traced to the unpacked code that decrypted it | `tests/qemu/antidebug_gate.py` |
+| Loaders and protectors: a program runs copies of itself from a file it wrote, deleted while it runs, and from a memfd; processes share memory and futexes; one traces another (`int3` nanomites, single steps, changed system calls, attaching); trap flag and `int1` tricks; 31 checks that also hold on Linux, replayed byte-exact; MCP's watch_last_write in one process lands on another's store | `tests/qemu/loaders_gate.py` |
+| Go: a program with goroutines, a loopback connection, a child process, and a config it wipes records and replays byte-exact, plain and UPX-packed, and the config is traced back to RC4's store | `tests/qemu/go_gate.py` |
 | Threads: unmodified musl pthreads (mutexes, condition variables, join) record and replay byte-exact; two threads racing on a counter lose updates while recording, replay the same losses, and MCP's watch_last_write traces the overwritten update to the other thread's store | `tests/qemu/threads_gate.sh` |
 | Networking: an HTTP server (epoll, accept4) on the machine's e1000 answers requests from the host through QEMU's port forward while recording (one at a time, four at once, 64 KiB over many segments); the received frames are journaled, and the recording replays byte-exact with the link down; a loopback TCP/UDP client and server pair replays byte-exact | `tests/qemu/net_gate.py` |
 | Console input and pipes: a Lua REPL session typed on COM1 (with line editing) is journaled at the steps it is delivered and replays byte-exact with nothing attached; a shell-style `producer \| consumer` pipeline moves 300000 bytes through read, poll, and select with keyframes mid-pipeline; EOF, EAGAIN, poll timeouts, and EPIPE | `tests/qemu/console_gate.py` |
@@ -256,26 +258,29 @@ Limits, stated plainly:
 - The network stack (#253) is small: IPv4 only (10.0.2.15 on QEMU's
   user-mode network), no fragments, TCP that takes segments in order and has
   no retransmission timer (the virtual link does not lose frames), no
-  TIME_WAIT, AF_INET sockets only (no AF_UNIX, so no `socketpair`), and epoll
-  is level-triggered (`EPOLLET` behaves like level).
+  TIME_WAIT, and AF_INET sockets only (no AF_UNIX, so no `socketpair`).
+  `EPOLLET` reports a file again once it was not ready in between, which is
+  what programs that read until `EAGAIN` rely on, not for every new arrival.
 - User `rdtsc`/`rdtscp` are trapped and journaled, and user `cpuid` is answered
   from a recorded, masked table where the CPU has CPUID faulting (KVM, recent
   bare metal; QEMU's emulator has none, so there `cpuid` runs natively).
   `rdrand`, `rdseed`, and `rdpid` cannot be trapped: they are hidden from the
   table, and a program that executes them anyway diverges; `verify` then names
   the instruction and its address (#241).
-- A program that looks for a debugger finds none by timing `rdtsc` and `cpuid`
-  (the trap's cost is taken out of every clock), by `ptrace(PTRACE_TRACEME)`,
-  or by `TracerPid` in `/proc/self/status`. It can still notice: 1 to 6 reads in
-  a hundred are slow, with `cpuid` between them up to 16; under TCG the first
-  one always is (use KVM for such programs); after 65536 reads with no system call the counter runs at its real
-  rate, so that programs can wait on it; system calls take longer than on
-  Linux; and `uname`, `cpuid`'s hypervisor leaves, and the small `/proc` are not
-  disguised. One process cannot trace another (`PTRACE_ATTACH` is refused).
-- `/proc` has only `status`, `comm`, `maps`, and `exe`, for `self` and each pid.
-  Writable `MAP_SHARED` file mappings work for files with no name
-  (`memfd_create`), one at a time, within one process. A program cannot
-  `execve` a file written in the machine, a memfd included.
+- A program that looks for a debugger or a recorder finds neither by timing
+  (short code, `cpuid`, and system calls show what they show on a CPU), by
+  `ptrace`, or in `/proc`, and `uname` and `cpuid` name no hypervisor. It can
+  still notice. Under TCG `cpuid` runs natively and says QEMU: use KVM for such
+  programs. The time of short code with no loop is a model, so code that
+  measures caches sees every load hit. Time is hidden only from a program that
+  reads the counter itself, and one that waits by reading it 65536 times in a
+  row then sees it jump by milliseconds every 4096 reads, as if preempted.
+  There is no ASLR and no vDSO.
+- `ptrace` has no debug registers (they read as 0), `PTRACE_LISTEN`, or
+  `PTRACE_SYSEMU`. `SIGSTOP` stops only a traced process. `/proc` and `/sys` have
+  what programs commonly read, not everything (`kernel/core/procfs.c`).
+  `clone` with `CLONE_VM|CLONE_VFORK` (`posix_spawn`, Go) gives the child a copy
+  of memory, not the parent's.
 - Keyframes are incremental (#244): each writes only the pages dirtied since
   the previous one into a reference-counted page pool on the disk, so memory
   is limited by the pool (the disk's size, or `pool=` for the RAM disk).
@@ -294,9 +299,10 @@ Limits, stated plainly:
   (`rootfs/`, passed with `-initrd`) and checkpointed with it, with `openat`,
   `read`/`write` and their `p`/`v` forms, `lseek`, `stat` and `statx`,
   `getdents64`, `mkdir`, `unlink`, `rename`, links, `ftruncate`, `fcntl`,
-  `dup`, `getcwd`/`chdir`, private file `mmap`, `memfd_create`, and `/dev/null`, `/dev/zero`,
-  `/dev/urandom`; processes (#248): `fork`, `vfork`, `execve`, `wait4`,
-  `kill`, zombies and orphans; threads (#251): `clone` for pthreads,
+  `dup`, `getcwd`/`chdir`, private and shared file `mmap`, `memfd_create`,
+  `eventfd`, and `/dev/null`, `/dev/zero`, `/dev/urandom`; processes (#248):
+  `fork`, `vfork`, `execve` and `execveat` (of any file, scripts included),
+  `wait4`, `waitid`, `kill`, `ptrace`, zombies and orphans; threads (#251): `clone` for pthreads,
   `futex`, `gettid`, `tgkill`; signals (#250); and console input, a tty,
   pipes, `poll`, and `select` (#249; ppoll's and pselect6's signal masks are
   not applied). Unimplemented calls return ENOSYS and are logged once.

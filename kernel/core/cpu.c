@@ -158,6 +158,25 @@ bool cpu_wrmsr_safe(uint32_t msr, uint64_t value) {
     return !g_msr_faulted;
 }
 
+static volatile bool g_int1_probing;
+static bool          g_int1_stays;
+
+void cpu_probe_int1(void) {
+    g_int1_probing = true;
+    __asm__ volatile(".byte 0xF1" : : : "memory");
+    g_int1_probing = false;
+}
+
+bool cpu_int1_probe_trap(trap_frame_t* f) {
+    if (!g_int1_probing) return false;
+    g_int1_probing = false;
+    g_int1_stays = *(const uint8_t*)f->rip == 0xF1;
+    if (g_int1_stays) f->rip++;
+    return true;
+}
+
+bool cpu_int1_stays(void) { return g_int1_stays; }
+
 /* ---- CPUID as user programs see it (#241) ---- */
 
 #define MSR_PLATFORM_INFO          0xCE
@@ -185,11 +204,11 @@ static void mask_leaf(cpuid_entry_t* e) {
     case 0x1:
         /* One CPU, APIC id 0. */
         r[1] = (r[1] & 0x0000FFFFu) | (1u << 16);
-        /* SSE3 PCLMUL SSSE3 CX16 SSE4.1 SSE4.2 MOVBE POPCNT AES, and the
-         * hypervisor bit. No RDRAND (untrappable), no XSAVE/AVX/FMA/F16C until
+        /* SSE3 PCLMUL SSSE3 CX16 SSE4.1 SSE4.2 MOVBE POPCNT AES. Not the
+         * hypervisor bit: the machine does not say it is virtual. No RDRAND (untrappable), no XSAVE/AVX/FMA/F16C until
          * their state is saved (#237). */
         r[2] &= (1u << 0) | (1u << 1) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) |
-                (1u << 22) | (1u << 23) | (1u << 25) | (1u << 31) |
+                (1u << 22) | (1u << 23) | (1u << 25) |
                 (fpu_has_xsave() ? (1u << 26) | (1u << 27) : 0) |              /* XSAVE OSXSAVE */
                 ((fpu_xcr0() & XCR0_AVX) ? (1u << 12) | (1u << 28) | (1u << 29) : 0);  /* FMA AVX F16C */
         /* No PSN, DS, ACPI, SS, TM, PBE. */
@@ -302,6 +321,12 @@ void cpu_cpuid_lookup(uint32_t leaf, uint32_t sub, uint32_t out[4]) {
         if ((e->flags & CPU_CPUID_INDEXED) && e->sub != sub) continue;
         for (int k = 0; k < 4; k++) out[k] = e->r[k];
         return;
+    }
+    /* Past the last leaf, Intel's CPUs answer as for the last basic one, and
+     * the hypervisors' range is past it like any other. */
+    const uint32_t* v = g_cpuid.count ? g_cpuid.e[0].r : 0;
+    if (v && v[1] == 0x756E6547 && leaf > v[0] && (leaf < 0x80000000 || leaf > 0x80000008) && v[0]) {
+        cpu_cpuid_lookup(v[0], sub, out);
     }
 }
 

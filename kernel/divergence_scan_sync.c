@@ -94,6 +94,7 @@ static uint32_t sum_scheduler(void* ctx) {
 typedef struct { uint32_t crc; uint32_t pid; } page_sum_t;
 static void sum_one_page(void* c, uint64_t virt, uint64_t phys, pte_t pte) {
     page_sum_t* s = (page_sum_t*)c;
+    if (pte & PAGE_FILE) return;        /* the file's: in "fs", mapped or not */
     /* The user bit is the page's protection as mprotect left it (#239); the
      * write bit is not, since snapshot-COW clears it until the first write.
      * The contents enter as the page's CRC, cached for pages unchanged since

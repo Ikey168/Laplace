@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -39,19 +40,63 @@ static int by_value(const void* a, const void* b) {
     return x < y ? -1 : x > y;
 }
 
-static void deltas(const char* what, int with_cpuid) {
-    static uint64_t d[N];
+static uint64_t d[N];
+
+static void report(const char* what) {
     int over = 0;
-    for (int i = 0; i < N; i++) {
-        uint64_t t = tsc();
-        if (with_cpuid) cpuid();
-        d[i] = tsc() - t;
-        over += d[i] > 1000;
-    }
+    for (int i = 0; i < N; i++) over += d[i] > 1000;
     uint64_t first = d[0];
     qsort(d, N, sizeof(d[0]), by_value);
     printf("%s: first %lu, min %lu, median %lu, p99 %lu, max %lu cycles; %d of %d over 1000\n", what, first, d[0],
            d[N / 2], d[N * 99 / 100], d[N - 1], over, N);
+}
+
+__attribute__((noinline)) static uint64_t tsc_called(void) { return tsc(); }
+
+static void timing(void) {
+    for (int i = 0; i < N; i++) {
+        uint64_t t = tsc();
+        d[i] = tsc() - t;
+    }
+    report("rdtsc");
+    for (int i = 0; i < N; i++) {
+        uint64_t t = tsc();
+        cpuid();
+        d[i] = tsc() - t;
+    }
+    report("cpuid");
+    for (int i = 0; i < N; i++) {                 /* through a function */
+        uint64_t t = tsc_called();
+        d[i] = tsc_called() - t;
+    }
+    report("called");
+    uint64_t last = tsc();
+    for (int i = 0; i < N; i++) {                 /* from one round of a loop to the next */
+        uint64_t t = tsc();
+        d[i] = t - last;
+        last = t;
+    }
+    report("loop");
+    for (int i = 0; i < N; i++) {
+        uint64_t t = tsc();
+        syscall(SYS_getppid);
+        d[i] = tsc() - t;
+    }
+    report("getppid");
+    /* After so many reads that a debugger might give up hiding: */
+    for (int i = 0; i < 70000; i++) tsc();
+    for (int i = 0; i < N; i++) {
+        uint64_t t = tsc();
+        d[i] = tsc() - t;
+    }
+    report("late");
+    /* Real work takes its time. */
+    uint64_t n0 = ns(), t0 = tsc();
+    volatile uint32_t x = 1;
+    for (int i = 0; i < 3000000; i++) x = x * 3 + 1;
+    uint64_t c = tsc() - t0, n = ns() - n0;
+    printf("work: 3 million rounds took %lu thousand cycles, %lu us: at least a cycle each %s\n", c / 1000, n / 1000,
+           c > 3000000 ? "yes" : "NO");
 }
 
 /* The counter's rate against the clock, asleep and while reading it hard. */
@@ -156,8 +201,7 @@ static void unpack(void) {
 }
 
 int main(void) {
-    deltas("rdtsc", 0);
-    deltas("cpuid", 1);
+    timing();
     double idle = rate(0), busy = rate(1);
     printf("clock: the counter runs at %.2f GHz asleep, %.2f GHz read in a loop: the same %s\n", idle, busy,
            yes(busy > idle * 0.95 && busy < idle * 1.05));

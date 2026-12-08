@@ -162,16 +162,23 @@ int main(void) {
 
     /* --- unnamed files, and what a mapping stores past the end --- */
     uint32_t un;
-    CHECK(memfs_create_unnamed(&fs, 0700, &un) == 0, "a file with no name");
+    CHECK(memfs_create_unnamed(&fs, 0700, "memfd:x", &un) == 0, "a file with no name");
     memfs_open_ref(&fs, un, 1);
     memfs_write(&fs, un, 0, "abc", 3);
     memfs_stat_t us;
-    CHECK(memfs_map_write(&fs, un, 2, "CDE", 3) == 3 && memfs_stat(&fs, un, &us) == 0 && us.size == 3,
+    uint64_t ue = memfs_map_page(&fs, un, 0, true, true);
+    if (ue) memcpy((char*)fs.env.page_ptr(ue & ~4095ULL) + 2, "CDE", 3);
+    CHECK(ue && !(ue & MEMFS_PAGE_KNOWN) && memfs_stat(&fs, un, &us) == 0 && us.size == 3,
           "a mapping's store past the end does not grow the file");
     CHECK(memfs_read(&fs, un, 0, buf, 10) == 3 && memcmp(buf, "abC", 3) == 0, "read stops at the end");
     CHECK(memfs_map_read(&fs, un, 0, buf, 5) == 5 && memcmp(buf, "abCDE", 5) == 0,
           "the next mapping has the bytes past it");
-    CHECK(memfs_map_write(&fs, un, 4096, "x", 1) == 0, "there is nothing past the last page");
+    CHECK(memfs_map_page(&fs, un, 1, true, true) == 0, "there is nothing past the last page");
+    memfs_truncate(&fs, un, 3 * 4096);
+    CHECK(memfs_map_page(&fs, un, 2, false, false) == 0 && memfs_map_page(&fs, un, 2, true, false) != 0,
+          "a hole gets its page when a mapping touches it");
+    memfs_truncate(&fs, un, 3);
+    memcpy((char*)fs.env.page_ptr(memfs_map_page(&fs, un, 0, true, true) & ~4095ULL) + 3, "DE", 2);
     memfs_write(&fs, un, 5, "z", 1);
     CHECK(memfs_read(&fs, un, 0, buf, 10) == 6 && memcmp(buf, "abC\0\0z", 6) == 0,
           "a file that grows over them has zeros");
@@ -190,7 +197,7 @@ int main(void) {
     memfs_for_each_page(&fs, collect, &taken);          /* harvest every page */
     g_now = 99999;                                        /* times must come from the blob */
     ksf_reader_t r = { blob, w.len, 0, true };
-    CHECK(memfs_restore(&fs, &r, 1) == 0 && r.pos == r.len, "the metadata restores");
+    CHECK(memfs_restore(&fs, &r, 2) == 0 && r.pos == r.len, "the metadata restores");
     for (int i = 0; i < taken.n; i++) memfs_attach_page(&fs, taken.ino[i], taken.idx[i], taken.frames[i]);
     CHECK(memfs_checksum(&fs, crc_of_page) == sum, "the restored tree has the same checksum");
     CHECK(g_live_pages == pages_before, "pages were moved, not copied or leaked");
@@ -213,7 +220,7 @@ int main(void) {
     g_cpio[110 + 12] ^= 1;
     memfs_init(&other, &ENV, g_cpio, g_len);
     ksf_reader_t r2 = { blob, w.len, 0, true };
-    CHECK(memfs_restore(&other, &r2, 1) == -MEMFS_EXDEV, "a recording with another seed is refused");
+    CHECK(memfs_restore(&other, &r2, 2) == -MEMFS_EXDEV, "a recording with another seed is refused");
     memfs_destroy(&other);
 
     memfs_open_ref(&fs, keep, -1);

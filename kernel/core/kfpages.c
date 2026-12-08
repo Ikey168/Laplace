@@ -282,6 +282,7 @@ static void add_page(ps_manifest_t* m, uint32_t pid, uint64_t va, bool known, ui
 static void build_one(void* c, uint64_t va, pte_t* pte) {
     build_ctx_t* b = (build_ctx_t*)c;
     uint64_t frame = *pte & LP_PTE_ADDR_MASK;
+    if (*pte & PAGE_FILE) return;             /* listed with the file's pages */
     if (frame_shared(frame)) {
         /* A shared frame's slot is found by the frame; its content is read
          * through the page that first named it. */
@@ -349,6 +350,13 @@ static void mark_one(void* c, uint64_t va, pte_t* pte) {
     while (m->r && m->r->end_addr <= va) m->r = m->r->next;
     bool writable = m->r && va >= m->r->start_addr && (m->r->flags & VMM_FLAG_WRITE);
     pte_t e = *pte;
+    if (e & PAGE_FILE) {
+        /* The file's page is the keyframe's now: the next store faults. */
+        if (!(e & PAGE_WRITABLE)) return;
+        *pte = e & ~(pte_t)PAGE_WRITABLE;
+        if (m->current) vmm_flush_tlb_page(va);
+        return;
+    }
     if (writable && (e & (PAGE_WRITABLE | PAGE_FORK_COW)) && !(e & PAGE_SNAPSHOT_COW)) {
         e = (e & ~(pte_t)PAGE_WRITABLE) | PAGE_SNAPSHOT_COW;
         m->marked++;
@@ -465,7 +473,7 @@ typedef struct {
 
 static void harvest_one(void* c, uint64_t va, pte_t* pte) {
     harv_ctx_t* h = (harv_ctx_t*)c;
-    if (!(*pte & PAGE_KF_KNOWN)) return;
+    if (!(*pte & PAGE_KF_KNOWN) || (*pte & PAGE_FILE)) return;
     if (frame_shared(*pte & LP_PTE_ADDR_MASK)) return;   /* another space maps it too */
     uint32_t id = ref_slot(h->pid, va);
     if (id == PS_NONE) return;

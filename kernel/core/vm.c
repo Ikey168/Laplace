@@ -47,6 +47,20 @@ bool vm_fault_in(vm_space_t* s, uint64_t va, bool write) {
     uint64_t page = va & ~0xFFFULL;
     if (vmm_get_physical_addr(s, page)) return true;
     tt_before_mapping_change();
+    if (files_shared_region(r)) {
+        /* The file's own frame: every mapping of the page has it. Read-only
+         * until a store, which the file must hear of (vmm_user_write_fault). */
+        bool there = files_shared_exists(r, page);
+        uint64_t frame = files_shared_frame(r, page, write);
+        if (!frame) return false;                    /* past the end of the file */
+        if (vmm_map_page(s, page, frame, (f & ~(uint32_t)PAGE_WRITABLE) | (write ? PAGE_WRITABLE : 0)) != 0) {
+            return false;
+        }
+        /* As below: the file got a page inside a segment. */
+        *vmm_get_page_table(s, page, PT_LEVEL, false) |= PAGE_FILE | (there ? 0 : PAGE_PM_NEW);
+        s->page_count--;                             /* the file's, and mapped anew after a restore */
+        return true;
+    }
     uint64_t phys = pmm_alloc();
     if (!phys) return false;
     kfp_page_added();
@@ -110,9 +124,10 @@ static bool remove_range(vm_space_t* s, uint64_t lo, uint64_t hi) {
     while (r) {
         vm_region_t* n = r->next;
         if (r->start_addr >= lo && r->end_addr <= hi) {
-            if (files_shared_region(r)) files_shared_sync(s, r->start_addr, r->end_addr);
+            uint32_t ino = files_shared_region(r) ? files_shared_ino(r) : 0;
             unmap_pages(s, r->start_addr, r->end_addr);
             unlink_region(s, r);
+            if (ino) files_shared_unmapped(ino);
         }
         r = n;
     }
@@ -204,7 +219,11 @@ int64_t vm_mmap(process_t* p, uint64_t addr, uint64_t len, uint64_t prot, uint64
         }
     }
     tt_before_mapping_change();
-    if (!vmm_create_region(s, at, len, prot_to_flags(prot), VMM_REGION_MMAP, "mmap")) {
+    vm_region_t* r = vmm_create_region(s, at, len, prot_to_flags(prot), VMM_REGION_MMAP, "mmap");
+    if (!r) return err(LX_ENOMEM);
+    /* Shared with the children it will fork: a file with no name. */
+    if ((flags & (MAP_SHARED | MAP_PRIVATE)) == MAP_SHARED && !files_shared_anon(r)) {
+        remove_range(s, at, at + len);
         return err(LX_ENOMEM);
     }
     return (int64_t)at;
@@ -235,6 +254,10 @@ int64_t vm_mprotect(process_t* p, uint64_t addr, uint64_t len, uint64_t prot) {
         for (uint64_t a = r->start_addr; a < r->end_addr; a += PAGE_SIZE) {
             pte_t* pte = vmm_get_page_table(s, a, PT_LEVEL, false);
             if (!pte || !(*pte & PAGE_PRESENT)) continue;
+            if (*pte & PAGE_FILE) {
+                vmm_unmap_page(s, a);    /* the next touch maps it as it may be used now */
+                continue;
+            }
             pte_t e = *pte & ~(pte_t)(PAGE_USER | PAGE_WRITABLE);
             if (!(f & PAGE_WRITABLE)) {
                 /* Nothing can write it now: its content is the keyframe's. */
@@ -272,12 +295,14 @@ int64_t vm_mremap(process_t* p, uint64_t old, uint64_t old_len, uint64_t new_len
         r->end_addr = old + new_len;   /* grow in place */
         return (int64_t)old;
     }
-    if (!(flags & MREMAP_MAYMOVE) || files_shared_region(r)) return err(LX_ENOMEM);
+    if (!(flags & MREMAP_MAYMOVE)) return err(LX_ENOMEM);
     uint64_t at = find_gap(s, new_len);
     if (!at) return err(LX_ENOMEM);
     if (!split_at(s, old) || !split_at(s, old + old_len)) return err(LX_ENOMEM);
     r = vmm_find_region(s, old);
-    if (!vmm_create_region(s, at, new_len, r->flags, r->type, r->name)) return err(LX_ENOMEM);
+    vm_region_t* moved = vmm_create_region(s, at, new_len, r->flags, r->type, r->name);
+    if (!moved) return err(LX_ENOMEM);
+    if (files_shared_region(r)) files_shared_moved(moved, r);
     /* Move the pages: the frames keep their contents, only the PTEs move. */
     for (uint64_t off = 0; off < old_len; off += PAGE_SIZE) {
         pte_t* from = vmm_get_page_table(s, old + off, PT_LEVEL, false);
