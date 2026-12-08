@@ -291,7 +291,9 @@ forward, newest epoch first (`reverse_*_scan` in `kernel/revbreak.c`).
 Hardware breakpoints and watchpoints (DR0-DR3) are armed only during searches
 and continues; a hit's exact instruction is found by single-stepping its
 segment. `watch_last_write` compares values at every step, then single-steps
-the segment where the value changed.
+all of the segment where the value changed and lands on the latest change in it.
+A value that changes and changes back between two kernel entries looks unchanged
+at both, so the search passes over it unless it starts inside that segment.
 
 **Front ends.** When the machine stops (a failed assertion, a fault, the last
 exit, or a debugger request) the debug monitor (`kernel/core/monitor.c`) serves

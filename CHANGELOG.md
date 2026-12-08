@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `watch_last_write` lands on the latest change when the bytes changed more
+  than once between two kernel entries. It landed on the first, so a page
+  mapped and then filled was traced to the `mmap` or `brk`, not to the store.
+- A new practical target in CI: a program that wipes its decrypted config
+  before it exits, traced back to the decrypting store.
+
 ## 0.1.0
 
 The first release: Laplace records and debugs unmodified Linux programs

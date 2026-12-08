@@ -45,6 +45,7 @@ extern const uint8_t user_image_musl_benchalloc[], user_image_musl_benchalloc_en
 extern const uint8_t user_image_musl_pipeline[], user_image_musl_pipeline_end[];
 extern const uint8_t user_image_musl_httpd[], user_image_musl_httpd_end[];
 extern const uint8_t user_image_musl_netloop[], user_image_musl_netloop_end[];
+extern const uint8_t user_image_musl_wiped[], user_image_musl_wiped_end[];
 
 static const lp_image_t g_images[] = {
     { "heisenbug", user_image_heisenbug, user_image_heisenbug_end, false },
@@ -70,6 +71,7 @@ static const lp_image_t g_images[] = {
     { "musl_pipeline", user_image_musl_pipeline, user_image_musl_pipeline_end, true },
     { "musl_httpd", user_image_musl_httpd, user_image_musl_httpd_end, true },
     { "musl_netloop", user_image_musl_netloop, user_image_musl_netloop_end, true },
+    { "musl_wiped", user_image_musl_wiped, user_image_musl_wiped_end, true },
 };
 
 const lp_image_t* proc_images(uint32_t* count) {

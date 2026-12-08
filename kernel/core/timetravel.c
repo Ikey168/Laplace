@@ -1202,13 +1202,21 @@ int tt_last_change(uint32_t pid, uint64_t addr, uint32_t len, tt_pos_t* where) {
     }
     rc = tt_goto(epoch, seg, 0);
     if (rc != TT_OK) return rc;
-    uint64_t old = watch_probe(&w);
+    uint64_t v = watch_probe(&w), last = 0;
     for (uint64_t i = 1;; i++) {
         rc = advance_to(epoch, seg, i);
-        if (rc == TT_SEGMENT_ENDED) break;   /* changed by the next entry itself */
-        if (rc != TT_OK) return rc;
-        if (watch_probe(&w) != old) break;
+        if (rc != TT_OK && rc != TT_SEGMENT_ENDED) return rc;
+        uint64_t now = watch_probe(&w);
+        if (rc == TT_SEGMENT_ENDED) {
+            if (now != v) last = 0;   /* changed by the next entry itself: stay on it */
+            break;
+        }
+        /* Keep the latest: a segment can change the bytes more than once (an
+         * mmap or brk that makes them readable, then the store). */
+        if (now != v) last = i;
+        v = now;
     }
+    if (last && (rc = tt_goto(epoch, seg, last)) != TT_OK) return rc;
     tt_position(where);
     kreverse_set_position(machine_epoch(), machine_step());
     return TT_OK;
