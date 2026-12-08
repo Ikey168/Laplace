@@ -126,12 +126,18 @@ bool cpu_rdmsr_safe(uint32_t msr, uint64_t* out);
 bool cpu_wrmsr_safe(uint32_t msr, uint64_t value);
 /* trap_dispatch: a kernel-mode #GP raised by a probe above. Skips the faulting
  * instruction and returns true; false when no probe is active. */
-/* INT1 (0xF1) traps: the saved rip is past it. KVM on AMD CPUs can leave it on
- * the instruction, which would run forever. Probed at boot: call the first once
- * traps work, the second from the handler of a #DB in kernel mode. */
+/* INT1 (0xF1) traps with a #DB, the saved rip past it. KVM on AMD CPUs can leave
+ * rip on the instruction, which would run forever, and QEMU 8's TCG does not know
+ * it (#UD). Probed at boot, once traps work. */
 void cpu_probe_int1(void);
-bool cpu_int1_probe_trap(trap_frame_t* f);
 bool cpu_int1_stays(void);
+bool cpu_int1_undefined(void);
+/* RF in the flags an IRET loads keeps an execution breakpoint from hitting for
+ * one instruction. QEMU 8's TCG keeps it for longer, and a breakpoint in a loop
+ * then misses (10's does not). Probed, not told by the hypervisor's name, which can be hidden. */
+bool cpu_probe_rf_lingers(void);
+/* A #DB or #UD in kernel mode: a probe's, or (false) the machine's to judge. */
+bool cpu_probe_trap(trap_frame_t* f);
 bool cpu_msr_probe_recover(trap_frame_t* frame);
 
 /* ---- CPUID as user programs see it (#241) ----

@@ -23,8 +23,11 @@
  *                  reverse-stepi times) instead of the self-test (#255);
  *                  bench=run: the run line only
  *   norecord       run without recording (with bench: the baseline run time)
+ *   noaslr         load programs at the same addresses every time (default: at
+ *                  random ones, which are recorded)
  *   stepover=tf|rf step over execution breakpoints with RF and a single step,
- *                  or RF alone (default: tf under QEMU's TCG, rf elsewhere)
+ *                  or RF alone (default: tf where RF alone misses hits, as
+ *                  on QEMU 8's TCG)
  */
 
 #include "core/cpu.h"
@@ -146,6 +149,8 @@ static void parse_cmdline(const char* cmd) {
         } else if (len == 9 && strncmp(tok, "bench=run", 9) == 0) {
             g_opts.bench = true;
             g_opts.bench_run_only = true;
+        } else if (len == 6 && strncmp(tok, "noaslr", 6) == 0) {
+            proc_set_aslr(false);
         } else if (len == 8 && strncmp(tok, "norecord", 8) == 0) {
             g_opts.norecord = true;
         } else if (len == 11 && strncmp(tok, "stepover=tf", 11) == 0) {
@@ -573,6 +578,7 @@ void laplace_main(uint32_t mb_magic, uint32_t mb_info) {
     machine_init();
     cpu_probe_int1();
     if (cpu_int1_stays()) kprintf("boot: INT1 leaves rip on the instruction here (KVM on AMD): corrected\n");
+    if (cpu_int1_undefined()) kprintf("boot: no INT1 here (QEMU 8's TCG): emulated\n");
     if (g_opts.stepover) machine_set_step_over_tf(g_opts.stepover == 1);
     kstate_init();
     kio_init();

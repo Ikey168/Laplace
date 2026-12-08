@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/personality.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -398,6 +399,46 @@ static void traps(void) {
     check("traps: a handler that returns to no address at all faults in the program", g_sig == SIGSEGV);
 }
 
+/* ---- Addresses ---- */
+
+typedef struct { unsigned long code, heap, map, stack; } where_t;
+
+static int tell_where(void) {
+    where_t w = { (unsigned long)&tell_where, (unsigned long)syscall(SYS_brk, 0), (unsigned long)mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), (unsigned long)&w };
+    return write(1, &w, sizeof(w)) != sizeof(w);
+}
+
+static where_t ask_where(int fixed) {
+    where_t w = { 0, 0, 0, 0 };
+    int out[2];
+    if (pipe(out)) return w;
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        dup2(out[1], 1);
+        if (fixed) personality(ADDR_NO_RANDOMIZE);
+        execl("/proc/self/exe", "loaders", "where", (char*)0);
+        _exit(1);
+    }
+    close(out[1]);
+    if (read(out[0], &w, sizeof(w)) != sizeof(w)) w.stack = 0;
+    close(out[0]);
+    status_of(c);
+    return w;
+}
+
+static void addresses(void) {
+    char b[16] = "";
+    where_t a = ask_where(0), c = ask_where(0), f = ask_where(1), g = ask_where(1);
+    extern const char __ehdr_start[];
+    int pie = (unsigned long)__ehdr_start > 0x10000000;
+    check("addresses: the stack, mmap, and the heap move from one run to the next",
+          a.stack && c.stack && a.stack != c.stack && a.map != c.map && a.heap != c.heap);
+    check("addresses: so does a position-independent program, and no other", pie == (a.code != c.code));
+    check("addresses: not with ADDR_NO_RANDOMIZE", f.stack && !memcmp(&f, &g, sizeof(f)));
+    check("addresses: the kernel says it randomizes them", slurp("/proc/sys/kernel/randomize_va_space", b, sizeof(b)) == 2 && b[0] == '2');
+}
+
 /* ---- The machine ---- */
 
 static void machine(void) {
@@ -435,6 +476,7 @@ static void machine(void) {
 
 int main(int argc, char** argv) {
     if (argc > 2 && !strcmp(argv[1], "two")) return stage(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "where")) return tell_where();
     if (argc > 1 && !strcmp(argv[1], "wait")) {
         char b;
         while (read(0, &b, 1) > 0) { }
@@ -454,6 +496,7 @@ int main(int argc, char** argv) {
     shared();
     tracing();
     traps();
+    addresses();
     machine();
     printf("loaders: done\n");
     return 0;

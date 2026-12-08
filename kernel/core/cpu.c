@@ -1,7 +1,6 @@
 /* Laplace core: GDT, TSS, IDT, 8259 PIC, and 8253 PIT (#219, #220). */
 
 #include "core/cpu.h"
-#include "core/console.h"
 #include "core/fpu.h"
 
 /* ---- GDT + TSS ---- */
@@ -159,7 +158,7 @@ bool cpu_wrmsr_safe(uint32_t msr, uint64_t value) {
 }
 
 static volatile bool g_int1_probing;
-static bool          g_int1_stays;
+static bool          g_int1_stays, g_int1_undefined;
 
 void cpu_probe_int1(void) {
     g_int1_probing = true;
@@ -167,15 +166,47 @@ void cpu_probe_int1(void) {
     g_int1_probing = false;
 }
 
-bool cpu_int1_probe_trap(trap_frame_t* f) {
+static volatile bool     g_rf_probing;
+static volatile uint32_t g_rf_hits;
+
+bool cpu_probe_rf_lingers(void) {
+    const uint32_t rounds = 64;
+    uint32_t n = rounds;
+    uint64_t at;
+    g_rf_hits = 0;
+    g_rf_probing = true;
+    __asm__ volatile("lea 1f(%%rip), %0\n\t"
+                     "mov %0, %%dr0\n\t"
+                     "mov $1, %0\n\t"                /* DR0, local, execution */
+                     "mov %0, %%dr7\n"
+                     "1: dec %1\n\t"
+                     "jnz 1b\n\t"
+                     "xor %0, %0\n\t"
+                     "mov %0, %%dr7\n\t"
+                     "mov %0, %%dr0"
+                     : "=&r"(at), "+r"(n) : : "cc", "memory");
+    g_rf_probing = false;
+    write_dr(6, 0);
+    return g_rf_hits < rounds - 1;                     /* the first may be missed right after MOV DR7 */
+}
+
+bool cpu_probe_trap(trap_frame_t* f) {
+    if (g_rf_probing) {
+        g_rf_hits++;
+        write_dr(6, 0);
+        f->rflags |= RFLAGS_RF;
+        return true;
+    }
     if (!g_int1_probing) return false;
     g_int1_probing = false;
-    g_int1_stays = *(const uint8_t*)f->rip == 0xF1;
-    if (g_int1_stays) f->rip++;
+    g_int1_undefined = f->vector == 6;
+    g_int1_stays = !g_int1_undefined && *(const uint8_t*)f->rip == 0xF1;
+    if (g_int1_stays || g_int1_undefined) f->rip++;
     return true;
 }
 
 bool cpu_int1_stays(void) { return g_int1_stays; }
+bool cpu_int1_undefined(void) { return g_int1_undefined; }
 
 /* ---- CPUID as user programs see it (#241) ---- */
 

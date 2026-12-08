@@ -8,11 +8,14 @@
  * captures they are not steps: a replay takes the same faults at the same
  * instructions without counting them.
  *
- * Layout (no randomization, so replays and reruns agree):
- *   ELF segments              where the binary says (static PIE: 0x555555554000)
- *   brk heap                  from the page after the highest segment, upward
- *   mmap                      top-down from LP_MMAP_TOP
- *   stack (Linux programs)    8 MiB below LP_LINUX_STACK_TOP, grown on demand
+ * Layout of a Linux program (proc.c), at random as Linux does it, or with noaslr
+ * on the command line or ADDR_NO_RANDOMIZE at the addresses in parentheses. The
+ * randomness is recorded, so a replay has the same addresses:
+ *   ELF segments              where the binary says; a PIE, 2/3 up (0x555555554000)
+ *   brk heap                  after the highest segment, upward
+ *   the dynamic loader        just above the mmap area
+ *   mmap                      top-down (from LP_MMAP_TOP)
+ *   stack                     8 MiB, grown on demand (below LP_LINUX_STACK_TOP)
  *
  * Before any change to a space's regions or pages while recording, a pending
  * keyframe writeback is finished (tt_before_mapping_change): the keyframe must

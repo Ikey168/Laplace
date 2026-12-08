@@ -10,7 +10,6 @@ static char       g_hypervisor[13];
 
 const pmu_info_t* pmu_info(void) { return &g_pmu; }
 const char* pmu_hypervisor(void) { return g_hypervisor; }
-bool pmu_tcg(void) { return g_hypervisor[0] == 'T' && g_hypervisor[1] == 'C' && g_hypervisor[2] == 'G'; }
 
 /* CPUID.1:ECX.31 and the vendor of leaf 0x40000000 ("KVMKVMKVM",
  * "TCGTCGTCGTCG", ...); empty on bare metal. */
@@ -56,7 +55,7 @@ static bool probe(uint32_t sel, uint32_t ctr, uint64_t event, uint64_t* got) {
 
 void pmu_init(void) {
     find_hypervisor();
-    kprintf("boot: hypervisor: %s\n", g_hypervisor[0] ? g_hypervisor : "none (bare metal)");
+    kprintf("boot: hypervisor: %s\n", g_hypervisor[0] ? g_hypervisor : "none named");
     uint32_t r[4];
     cpu_cpuid(0, 0, r);
     char vendor[13];

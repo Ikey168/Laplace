@@ -81,6 +81,10 @@ uint32_t proc_live_count(void);
  * failure p is unchanged. Returns 0 or -errno. */
 int      proc_exec(process_t* p, const lp_image_t* image, uint32_t argc, const char* const* argv,
                    uint32_t envc, const char* const* envp);
+/* Load programs at random addresses (default), or at the same ones always
+ * (noaslr on the command line). */
+void     proc_set_aslr(bool on);
+bool     proc_aslr(void);
 /* Bytes of an image. False past its end. */
 bool     proc_image_read(const lp_image_t* image, uint64_t off, void* buf, uint64_t len);
 
@@ -108,9 +112,10 @@ typedef struct {
     uint32_t pt_stop;                /* what it stopped for: signal | event << 8 */
     uint32_t pt_msg;                 /* PTRACE_GETEVENTMSG */
     int32_t  orig_rax;               /* the last system call */
-    uint32_t interrupted;            /* a signal ended it: it may have to be made again */
+    uint16_t interrupted;            /* a signal ended it: it may have to be made again */
+    uint16_t no_random;              /* personality(ADDR_NO_RANDOMIZE), for its next execve */
     uint32_t pt_pass;                /* a signal its tracer passed on: delivered next, no stop */
-    uint8_t  reserved[8];
+    uint64_t mmap_top;               /* mmap goes down from here; 0: LP_MMAP_TOP */
     uint8_t  fpu[FPU_AREA_MAX];      /* 64-byte aligned: lp_arch_t is */
 } __attribute__((aligned(64))) lp_arch_t;
 

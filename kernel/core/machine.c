@@ -79,11 +79,11 @@ static int            g_pm_slot = -1;
 static bool           g_pm_stepping;
 static bool           g_pm_moved;        /* its breakpoint waits past a string instruction */
 /* Stepping over an execution breakpoint: RF for the instruction, and under
- * QEMU's TCG a single step right after it (TCG applies RF to a whole
+ * some QEMUs' TCG (cpu_probe_rf_lingers) a single step right after it (TCG applies RF to a whole
  * translated block, so without the step a breakpoint in a loop would not hit
  * again). Elsewhere RF alone, one trap per hit instead of two (#255). */
 static bool           g_stepping_over;
-static bool           g_rf_per_block;    /* TCG */
+static bool           g_rf_per_block;
 static bool           g_rf_over;         /* RF alone was set since the last entry */
 static bool           g_step_over;       /* entering: step over the breakpoints at rip */
 /* #245: a user breakpoint reported at the instruction where a preemption
@@ -119,7 +119,9 @@ static uint64_t g_trace_bad_step;
 /* ---- Accessors ---- */
 
 void machine_init(void) {
-    g_rf_per_block = pmu_tcg();
+    g_rf_per_block = cpu_probe_rf_lingers();
+    kprintf("boot: breakpoints are stepped over with %s\n",
+            g_rf_per_block ? "RF and a single step (RF alone misses hits here, as on QEMU 8's TCG)" : "RF");
     sched_record_init(&g_sr, SCHED_REC_RECORD, g_sr_points, SCHED_POINTS_MAX);
 }
 
@@ -1506,10 +1508,10 @@ void trap_dispatch(trap_frame_t* f) {
          * the first. DR6 already holds both causes for that handler, so return
          * without touching it. */
         if (f->vector == VEC_DEBUG) {
-            cpu_int1_probe_trap(f);
+            cpu_probe_trap(f);
             return;
         }
-        if (cpu_msr_probe_recover(f)) return;
+        if (cpu_msr_probe_recover(f) || (f->vector == 6 && cpu_probe_trap(f))) return;
         kernel_trap(f);
     }
 
@@ -1536,6 +1538,13 @@ void trap_dispatch(trap_frame_t* f) {
             return;
         }
         preempted = true;
+    }
+    if (f->vector == 6 && cpu_int1_undefined()) {
+        uint8_t op = 0;
+        if (uaccess_read(g_cur->address_space, f->rip, &op, 1) && op == 0xF1) {
+            f->rip++;                  /* the trap it should have been */
+            vector = VEC_DEBUG;
+        }
     }
     if (f->vector == VEC_DEBUG && cpu_int1_stays() && !(read_dr6() & 0x400F)) {
         uint8_t op = 0;
