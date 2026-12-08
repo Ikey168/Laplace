@@ -231,6 +231,7 @@ Everything in this table runs in the booted kernel and is exercised in CI
 | Files: a seed image, then a program's own files, in keyframes and checksums; unmodified Lua 5.4 runs a script from the image, writes a file and reads it back, and replays byte-exact; a recording refuses another seed | `tests/qemu/files_gate.sh` |
 | Inputs (clock reads, entropy, and later console and network) are one journaled record with payloads of any size: 10 MiB read in one epoch replays byte-exact; a replay whose input call differs from the recording stops at that step and is reported | `tests/qemu/input_gate.sh` |
 | Processes: 50 children fork (copy-on-write), exec, exit, and are reaped with their statuses; kill ends a child; rewinding between a fork and its exec shows both processes in gdb and MCP | `tests/qemu/proc_gate.sh` |
+| Programs that look for a debugger (timing `rdtsc` and `cpuid`, `ptrace` on themselves, `TracerPid`) see what they see on Linux without one, under TCG and KVM; a UPX-packed program unpacks itself through a memfd, replays byte-exact, and its wiped config is traced to the unpacked code that decrypted it | `tests/qemu/antidebug_gate.py` |
 | Threads: unmodified musl pthreads (mutexes, condition variables, join) record and replay byte-exact; two threads racing on a counter lose updates while recording, replay the same losses, and MCP's watch_last_write traces the overwritten update to the other thread's store | `tests/qemu/threads_gate.sh` |
 | Networking: an HTTP server (epoll, accept4) on the machine's e1000 answers requests from the host through QEMU's port forward while recording (one at a time, four at once, 64 KiB over many segments); the received frames are journaled, and the recording replays byte-exact with the link down; a loopback TCP/UDP client and server pair replays byte-exact | `tests/qemu/net_gate.py` |
 | Console input and pipes: a Lua REPL session typed on COM1 (with line editing) is journaled at the steps it is delivered and replays byte-exact with nothing attached; a shell-style `producer \| consumer` pipeline moves 300000 bytes through read, poll, and select with keyframes mid-pipeline; EOF, EAGAIN, poll timeouts, and EPIPE | `tests/qemu/console_gate.py` |
@@ -263,6 +264,18 @@ Limits, stated plainly:
   `rdrand`, `rdseed`, and `rdpid` cannot be trapped: they are hidden from the
   table, and a program that executes them anyway diverges; `verify` then names
   the instruction and its address (#241).
+- A program that looks for a debugger finds none by timing `rdtsc` and `cpuid`
+  (the trap's cost is taken out of every clock), by `ptrace(PTRACE_TRACEME)`,
+  or by `TracerPid` in `/proc/self/status`. It can still notice: 1 to 6 reads in
+  a hundred are slow, with `cpuid` between them up to 16; under TCG the first
+  one always is (use KVM for such programs); after 65536 reads with no system call the counter runs at its real
+  rate, so that programs can wait on it; system calls take longer than on
+  Linux; and `uname`, `cpuid`'s hypervisor leaves, and the small `/proc` are not
+  disguised. One process cannot trace another (`PTRACE_ATTACH` is refused).
+- `/proc` has only `status`, `comm`, `maps`, and `exe`, for `self` and each pid.
+  Writable `MAP_SHARED` file mappings work for files with no name
+  (`memfd_create`), one at a time, within one process. A program cannot
+  `execve` a file written in the machine, a memfd included.
 - Keyframes are incremental (#244): each writes only the pages dirtied since
   the previous one into a reference-counted page pool on the disk, so memory
   is limited by the pool (the disk's size, or `pool=` for the RAM disk).
@@ -281,7 +294,7 @@ Limits, stated plainly:
   (`rootfs/`, passed with `-initrd`) and checkpointed with it, with `openat`,
   `read`/`write` and their `p`/`v` forms, `lseek`, `stat` and `statx`,
   `getdents64`, `mkdir`, `unlink`, `rename`, links, `ftruncate`, `fcntl`,
-  `dup`, `getcwd`/`chdir`, private file `mmap`, and `/dev/null`, `/dev/zero`,
+  `dup`, `getcwd`/`chdir`, private file `mmap`, `memfd_create`, and `/dev/null`, `/dev/zero`,
   `/dev/urandom`; processes (#248): `fork`, `vfork`, `execve`, `wait4`,
   `kill`, zombies and orphans; threads (#251): `clone` for pthreads,
   `futex`, `gettid`, `tgkill`; signals (#250); and console input, a tty,

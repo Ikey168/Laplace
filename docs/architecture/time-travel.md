@@ -45,7 +45,12 @@ entropy (`SYS_RANDOM`) system calls go through `ktime_read()` and
 `kentropy_fill()`. User-mode `rdtsc` and `rdtscp` raise #GP (CR4.TSD) and are
 emulated from `ktime_read()`; with CPUID faulting, user `cpuid` raises #GP too
 and is answered from a masked table captured in every keyframe's kernel state
-(#241). Each emulated instruction is a kernel entry, so a step. Everything else
+(#241). Each emulated instruction is a kernel entry, so a step. The trap would
+show in the counter, so the counter every clock reads (`clock_tsc()`) stands
+still while an instruction is emulated, and leaves out the trap in and out and
+the interrupts, keyframes, and copy-on-write faults between two emulations
+(`kernel/core/clock.c`). The journal holds the values the program saw, so a
+replay needs none of this. Everything else
 a program observes is a function of its memory and registers, so re-executing
 from a keyframe with the journal reproduces the run exactly, unless it
 executes an instruction nothing can trap (`rdrand`, `rdseed`, `rdpid`), which
@@ -290,10 +295,11 @@ re-executes each retained epoch from its keyframe to its end and compares.
 forward, newest epoch first (`reverse_*_scan` in `kernel/revbreak.c`).
 Hardware breakpoints and watchpoints (DR0-DR3) are armed only during searches
 and continues; a hit's exact instruction is found by single-stepping its
-segment. `watch_last_write` compares values at every step, then single-steps
-all of the segment where the value changed and lands on the latest change in it.
-A value that changes and changes back between two kernel entries looks unchanged
-at both, so the search passes over it unless it starts inside that segment.
+segment. `watch_last_write` arms watchpoints on the bytes and compares them after
+every store that hits one, and at the start of every segment, which sees what
+the kernel changed while it handled the entry (a `read` into them, an `mmap`
+that made them readable). It lands on the latest change, also when the bytes
+changed several times, or changed and changed back, between two entries.
 
 **Front ends.** When the machine stops (a failed assertion, a fault, the last
 exit, or a debugger request) the debug monitor (`kernel/core/monitor.c`) serves

@@ -139,6 +139,9 @@ typedef struct {
 } machine_hwbp_t;
 void machine_set_hwbp(int slot, const machine_hwbp_t* bp);
 void machine_clear_hwbps(void);
+/* Borrow the slots: copy them out, and put them back. */
+void machine_get_hwbps(machine_hwbp_t out[MACHINE_MAX_HWBP]);
+void machine_put_hwbps(const machine_hwbp_t in[MACHINE_MAX_HWBP]);
 bool machine_hwbps_set(void);
 /* Arm the set breakpoints for the next runs (continue / search only). */
 void machine_set_hwbp_active(bool on);
@@ -146,6 +149,8 @@ void machine_set_hwbp_active(bool on);
 /* A callback at every replayed entry, before the stop checks (#226 scans). */
 typedef void (*machine_entry_hook_fn)(void* ctx, uint64_t step);
 void machine_set_entry_hook(machine_entry_hook_fn fn, void* ctx);
+/* Called when entry `step` has been handled, before the segment after it runs. */
+void machine_set_segment_hook(machine_entry_hook_fn fn, void* ctx);
 
 /* Breakpoint searches (#228): while set, a hardware breakpoint or watchpoint
  * hit during replay calls fn(ctx, segment, ordinal, dr6) and execution

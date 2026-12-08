@@ -12,6 +12,7 @@
 
 #include "time_record.h"
 #include "core/kio.h"
+#include "core/clock.h"
 
 /* Read the x86 timestamp counter. */
 static uint64_t ktime_rdtsc(void* ctx) {
@@ -31,10 +32,14 @@ void ktime_init(void) {
 
 /* Clock reads are inputs like any other: the generic journal records them
  * (#242). The time_record module stays for its host tests and the OFF mode. */
-static uint64_t live_rdtsc(void) { return ktime_rdtsc(0); }
+static uint64_t live_rdtsc(void) { return clock_tsc(); }
 
 uint64_t ktime_read(void) {
     return kio_time(live_rdtsc);
+}
+
+uint64_t ktime_read_emulated(void) {
+    return kio_time(clock_emul_tsc);
 }
 
 void ktime_set_mode(time_rec_mode_t mode) {

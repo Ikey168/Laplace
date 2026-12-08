@@ -83,6 +83,8 @@ uint32_t time_record_values(const time_record_t* tr, const uint64_t** out);
 #define KTIME_LOG_MAX 4096
 void     ktime_init(void);
 uint64_t ktime_read(void);
+/* The same for a trapped user RDTSC: live, the counter at the trap (core/clock.h). */
+uint64_t      ktime_read_emulated(void);
 void     ktime_set_mode(time_rec_mode_t mode);
 void     ktime_begin_epoch(uint64_t epoch);
 uint32_t ktime_values(const uint64_t** out);

@@ -5,6 +5,14 @@
 - `watch_last_write` lands on the latest change when the bytes changed more
   than once between two kernel entries. It landed on the first, so a page
   mapped and then filled was traced to the `mmap` or `brk`, not to the store.
+  It uses hardware watchpoints, and also finds a store that puts back the value
+  the bytes had at the last kernel entry.
+- Timing `rdtsc` and `cpuid` no longer shows that they trap: the cost is taken
+  out of the counter and of every clock derived from it.
+- `ptrace`: `PTRACE_TRACEME` works once, as on Linux; attaching is refused.
+- `/proc/self` and `/proc/PID`: `status`, `comm`, `maps`, and `exe`.
+- `memfd_create`, `msync`, and writable shared mappings of files with no name:
+  UPX-packed programs run.
 - A new practical target in CI: a program that wipes its decrypted config
   before it exits, traced back to the decrypting store.
 

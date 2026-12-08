@@ -114,12 +114,19 @@ int  memfs_parent(memfs_t* fs, uint32_t cwd, const char* path, uint32_t* dir, co
 /* Create a file, directory, or symlink (target for symlinks) under cwd. */
 int  memfs_create(memfs_t* fs, uint32_t cwd, const char* path, uint16_t type, uint16_t mode,
                   const char* target, uint32_t* ino);
+/* A regular file with no name (memfd_create): it lives while it is open. */
+int  memfs_create_unnamed(memfs_t* fs, uint16_t mode, uint32_t* ino);
 int  memfs_unlink(memfs_t* fs, uint32_t cwd, const char* path, bool dir);
 int  memfs_rename(memfs_t* fs, uint32_t cwd, const char* from, const char* to);
 int  memfs_link(memfs_t* fs, uint32_t cwd, const char* from, const char* to);
 
 int64_t memfs_read(memfs_t* fs, uint32_t ino, uint64_t off, void* buf, uint64_t len);
 int64_t memfs_write(memfs_t* fs, uint32_t ino, uint64_t off, const void* buf, uint64_t len);
+/* The file as a shared mapping has it: to the end of its last page. Bytes
+ * stored past the end of the file are not in the file, but the page keeps them
+ * for the next mapping, as Linux's page cache does (UPX runs code there). */
+int64_t memfs_map_read(memfs_t* fs, uint32_t ino, uint64_t off, void* buf, uint64_t len);
+int64_t memfs_map_write(memfs_t* fs, uint32_t ino, uint64_t off, const void* buf, uint64_t len);
 int  memfs_truncate(memfs_t* fs, uint32_t ino, uint64_t size);
 int  memfs_readlink(memfs_t* fs, uint32_t ino, char* buf, uint32_t cap);
 int  memfs_stat(memfs_t* fs, uint32_t ino, memfs_stat_t* st);

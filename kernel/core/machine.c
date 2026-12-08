@@ -93,6 +93,8 @@ static uint64_t       g_over_rip;
 /* Scans (#226): called at every replayed entry, before the stop checks. */
 static machine_entry_hook_fn g_entry_hook;
 static void*                 g_entry_hook_ctx;
+static machine_entry_hook_fn g_segment_hook;
+static void*                 g_segment_hook_ctx;
 
 /* #241: per-instruction hook while single-stepping (leak diagnosis). */
 static machine_insn_hook_fn g_insn_hook;
@@ -200,6 +202,10 @@ void machine_set_hit_hook(machine_hit_hook_fn fn, void* ctx) {
     g_hit_hook = fn;
     g_hit_hook_ctx = ctx;
 }
+void machine_set_segment_hook(machine_entry_hook_fn fn, void* ctx) {
+    g_segment_hook = fn;
+    g_segment_hook_ctx = ctx;
+}
 void machine_set_entry_hook(machine_entry_hook_fn fn, void* ctx) {
     g_entry_hook = fn;
     g_entry_hook_ctx = ctx;
@@ -224,6 +230,14 @@ void machine_set_hwbp(int slot, const machine_hwbp_t* bp) {
 
 void machine_set_hwbp_active(bool on) { g_hwbp_active = on; }
 bool machine_hwbps_set(void) { return g_hwbp_armed; }
+
+void machine_get_hwbps(machine_hwbp_t out[MACHINE_MAX_HWBP]) {
+    for (int i = 0; i < MACHINE_MAX_HWBP; i++) out[i] = g_hwbp[i];
+}
+
+void machine_put_hwbps(const machine_hwbp_t in[MACHINE_MAX_HWBP]) {
+    for (int i = 0; i < MACHINE_MAX_HWBP; i++) machine_set_hwbp(i, &in[i]);
+}
 
 void machine_clear_hwbps(void) {
     for (int i = 0; i < MACHINE_MAX_HWBP; i++) g_hwbp[i].active = false;
@@ -755,6 +769,9 @@ static int64_t sys_random(process_t* p, uint64_t buf, uint64_t len) {
 
 typedef enum { EMUL_NONE = 0, EMUL_RDTSC, EMUL_RDTSCP, EMUL_CPUID } emul_t;
 
+static uint64_t g_entered_tsc;         /* the CPU's counter at this trap */
+static emul_t   g_emulated;            /* what this trap emulated, recording */
+
 static emul_t emulated_insn(process_t* p, uint64_t* len) {
     if (g_pending.vector != VEC_GPF || g_pending.error != 0) return EMUL_NONE;
     uint8_t b[3] = { 0, 0, 0 };
@@ -772,12 +789,16 @@ static emul_t emulated_insn(process_t* p, uint64_t* len) {
 
 static void emulate(process_t* p, emul_t kind, uint64_t len) {
     process_context_t* c = &p->context;
+    if (g_mode == MACHINE_LIVE) {
+        clock_emul_begin((uint32_t)p->pid, g_entered_tsc, kind == EMUL_CPUID);
+        g_emulated = kind;
+    }
     if (kind == EMUL_CPUID) {
         uint32_t r[4];
         cpu_cpuid_lookup((uint32_t)c->rax, (uint32_t)c->rcx, r);
         c->rax = r[0]; c->rbx = r[1]; c->rcx = r[2]; c->rdx = r[3];
     } else {
-        uint64_t t = ktime_read();
+        uint64_t t = ktime_read_emulated();
         c->rax = (uint32_t)t;
         c->rdx = t >> 32;
         if (kind == EMUL_RDTSCP) c->rcx = 0;   /* IA32_TSC_AUX: CPU 0 */
@@ -954,6 +975,7 @@ static bool start_segment(void) {
     g_stepping = want_stepping();
     g_pm_stepping = false;
     g_bp_reported = false;
+    if (g_segment_hook) g_segment_hook(g_segment_hook_ctx, g_step - 1);
     if (g_mode == MACHINE_REPLAY && preempt_arm(g_cur, g_step) == PREEMPT_BAD) {
         g_pick_stop = STOP_DIVERGED;
         return false;
@@ -1317,6 +1339,7 @@ static bool preemption_point_here(trap_frame_t* f) {
 }
 
 void trap_dispatch(trap_frame_t* f) {
+    uint64_t entered = rdtsc();
     bool from_user = (f->cs & 3) == 3;
     uint64_t vector = f->vector, error = f->error;
     bool irq_at_point = false;
@@ -1328,7 +1351,10 @@ void trap_dispatch(trap_frame_t* f) {
          * IRET returns to, on QEMU 10's TCG). */
         if (!from_user) return;
         if (!async_entry_wanted()) {
-            if (g_mode != MACHINE_REPLAY || !preemption_point_here(f)) return;
+            if (g_mode != MACHINE_REPLAY || !preemption_point_here(f)) {
+                clock_emul_interrupted(entered);
+                return;
+            }
             irq_at_point = true;
         }
         error = 0;
@@ -1365,7 +1391,10 @@ void trap_dispatch(trap_frame_t* f) {
     if (handled) {
         /* The faulting instruction runs again, but a recording may have been
          * preempted in between, with the page in place (#245). */
-        if (!preemption_point_here(f)) return;
+        if (!preemption_point_here(f)) {
+            clock_emul_interrupted(entered);
+            return;
+        }
         preempted = true;
     }
     if (f->vector == VEC_DEBUG && g_mode == MACHINE_REPLAY) {
@@ -1374,6 +1403,9 @@ void trap_dispatch(trap_frame_t* f) {
     }
 
     /* A kernel entry: one step of the machine. */
+    g_entered_tsc = entered;
+    const process_t* before = g_cur;
+    g_emulated = EMUL_NONE;
     ctx_from_frame(&g_cur->context, f);
     g_cur->context.rflags &= ~(RFLAGS_TF | RFLAGS_RF);
     if (vector == VEC_LINUX_SYSCALL && (g_stepping || g_stepping_over || g_pm_stepping)) {
@@ -1431,4 +1463,8 @@ void trap_dispatch(trap_frame_t* f) {
     }
     if (!take_points_at_start()) machine_exit();
     load_current(f);
+    if (g_mode != MACHINE_LIVE) return;
+    if (g_emulated != EMUL_NONE) clock_emul_end((uint32_t)g_cur->pid, g_emulated == EMUL_CPUID);
+    else if (vector == VEC_TIMER && g_cur == before) clock_emul_interrupted(entered);   /* a keyframe, say */
+    else clock_emul_break(vec_is_syscall(vector));
 }

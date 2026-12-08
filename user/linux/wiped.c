@@ -5,7 +5,8 @@
  *
  * The page is mapped and filled with no system call in between, so its bytes
  * change twice in one segment: when mmap makes them readable, and when the
- * decryption stores them. watch_last_write must find the second.
+ * decryption stores them. watch_last_write must find the second, and flip()'s
+ * store that puts a value back.
  */
 
 #include <arpa/inet.h>
@@ -48,6 +49,14 @@ __attribute__((noinline)) void decrypt(unsigned char* out, const unsigned char* 
     }
 }
 
+/* A value that changes and changes back with no system call in between. */
+volatile int g_flip = 7;
+
+__attribute__((noinline)) void flip(void) {
+    g_flip = 9;
+    g_flip = 7;
+}
+
 static int serve(int ls) {
     char b[256];
     int c = accept(ls, 0, 0);
@@ -73,6 +82,7 @@ int main(void) {
     g_config = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (g_config == MAP_FAILED) return 13;
     decrypt(g_config, blob, CONFIG_LEN);
+    flip();
 
     char msg[128], reply[8];
     int n = snprintf(msg, sizeof(msg), "GET %.*s id=%08x at=%ld.%09ld\r\n", CONFIG_LEN, (char*)g_config, id,

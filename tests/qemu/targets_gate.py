@@ -294,6 +294,8 @@ def gate_wiped():
             r = re.search(r"bytes=([0-9a-f]+)", mcp.tool("read_memory", pid=1, addr=cfg, len=n))
             return bytes.fromhex(r.group(1)) if r else None
 
+        at = mcp.tool("where")
+        end = {"epoch": field(at, "epoch"), "offset": field(at, "offset")}
         cfg = field(mcp.tool("read_memory", pid=1, addr=syms["g_config"][0], len=8), "u64")
         check(config() == bytes(len(want)), "wiped: at the end the config is zeros")
         last = len(want) - 1
@@ -308,6 +310,14 @@ def gate_wiped():
         check(config() == want, "wiped: ... where the last byte has just been stored")
         mcp.tool("reverse_stepi")
         check(config() == want[:last] + b"\0", "wiped: ... and one instruction earlier it was not")
+        mcp.tool("rewind_to", **end)
+        lo, sz = syms["flip"]
+        hit = mcp.tool("watch_last_write", pid=1, addr=syms["g_flip"][0], len=4)
+        now = field(mcp.tool("read_memory", pid=1, addr=syms["g_flip"][0], len=4), "u32")
+        mcp.tool("reverse_stepi")
+        was = field(mcp.tool("read_memory", pid=1, addr=syms["g_flip"][0], len=4), "u32")
+        check(lo <= (field(hit, "rip") or 0) <= lo + sz and (was, now) == (9, 7),
+              "wiped: a store that puts a value back, with no kernel entry since it changed, is found")
         mcp.close()
     finally:
         m.close()

@@ -63,7 +63,7 @@ static process_t* do_fork(process_t* p, int64_t* err_out) {
     }
     for (vm_region_t* r = p->address_space->regions; r; r = r->next) {
         if (!vmm_create_region(c->address_space, r->start_addr, r->end_addr - r->start_addr, r->flags,
-                               r->type, r->name)) {
+                               r->type, files_shared_region(r) ? "mmap" : r->name)) {
             proc_destroy(c);
             *err_out = err(LX_ENOMEM);
             return 0;
@@ -80,6 +80,7 @@ static process_t* do_fork(process_t* p, int64_t* err_out) {
     c->context = p->context;
     c->context.rax = 0;                        /* fork returns 0 in the child */
     memcpy(c->arch, p->arch, sizeof(lp_arch_t));
+    proc_arch(c)->traced = 0;                  /* a tracee's children are not traced */
     c->ppid = (pid_t)p->tgid;                  /* a thread's children are its group's */
     c->entry_point = p->entry_point;
     c->stack_start = p->stack_start;
@@ -109,6 +110,7 @@ static process_t* do_thread(process_t* p, int64_t* err_out) {
     c->context.rax = 0;
     memcpy(c->arch, p->arch, sizeof(lp_arch_t));
     proc_arch(c)->clear_child_tid = 0;
+    proc_arch(c)->traced = 0;
     c->tgid = p->tgid;
     c->ppid = p->ppid;
     c->entry_point = p->entry_point;
@@ -289,6 +291,31 @@ static lx_after_t do_kill(process_t* p, int64_t pid, uint64_t sig, int32_t code,
     return t->tgid == p->tgid && sig == SIG_SIGKILL ? LX_SWITCHED : LX_CONTINUE;
 }
 
+/* ---- ptrace ----
+ *
+ * Programs call it on themselves to find a debugger: PTRACE_TRACEME works
+ * once, and fails when someone traces the process already. Laplace's
+ * debuggers are not tracers, so it answers as on a machine with none. There
+ * is no tracing of one process by another: attaching is refused, as Linux
+ * refuses it without the privilege, and said on the console. */
+
+#define PTRACE_TRACEME 0
+#define PTRACE_ATTACH  16
+#define PTRACE_SEIZE   0x4206
+
+static int64_t sys_ptrace(process_t* p, uint64_t req, int64_t pid) {
+    if (req == PTRACE_TRACEME) {
+        if (proc_arch(p)->traced) return err(LX_EPERM);
+        proc_arch(p)->traced = 1;
+        return 0;
+    }
+    process_t* t = pid > 0 ? proc_by_pid((uint32_t)pid) : 0;
+    if (!t) return err(LX_ESRCH);
+    if (req != PTRACE_ATTACH && req != PTRACE_SEIZE) return err(LX_ESRCH);   /* not its tracer */
+    if (!machine_quiet()) kprintf("linux: pid %d: ptrace cannot attach to pid %d: refused\n", p->pid, t->pid);
+    return err(LX_EPERM);
+}
+
 /* ---- futex (#251) ---- */
 
 #define FUTEX_WAIT            0
@@ -458,6 +485,7 @@ bool pctl_syscall(process_t* p, uint64_t nr, lx_after_t* after) {
         r = uaccess_write(p->address_space, a2, &mask, 8) ? 8 : err(LX_EFAULT);
         break;
     }
+    case 101: r = sys_ptrace(p, a0, (int64_t)a1); break;
     case 109: r = 0; break;                     /* setpgid */
     case 121:                                   /* getpgid */
     case 124:                                   /* getsid */
