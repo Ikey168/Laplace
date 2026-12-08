@@ -78,6 +78,7 @@ jobs:
           gcc -I../include -Wall -o /tmp/t_memfs  test_memfs.c                ../kernel/memfs.c ../kernel/kstate_format.c ../kernel/snapshot_store.c && /tmp/t_memfs
           gcc -I../include -Wall -o /tmp/t_iorec  test_iorec.c                ../kernel/iorec.c && /tmp/t_iorec
           gcc -I../include -Wall -o /tmp/t_pm     test_pmatch.c               ../kernel/pmatch.c && /tmp/t_pm
+          gcc -I../include -Wall -o /tmp/t_insn   test_insn.c                 ../kernel/insn.c && /tmp/t_insn
           gcc -I../include -Wall -o /tmp/t_rd     test_replay_driver.c        ../kernel/replay_driver.c ../kernel/replay_engine.c && /tmp/t_rd
           gcc -I../include -Wall -o /tmp/t_ds     test_divergence_scan.c      ../kernel/divergence_scan.c ../kernel/divergence.c && /tmp/t_ds
           gcc -I../include -Wall -o /tmp/t_gsl    test_gdb_serial.c           ../kernel/gdb_serial.c ../kernel/gdbstub.c ../kernel/gdbstub_sync.c && /tmp/t_gsl
@@ -161,6 +162,10 @@ jobs:
         run: |
           sudo apt-get install -y upx-ucl
           UPX_REQUIRED=1 python3 tests/qemu/antidebug_gate.py
+      - name: Programs run programs they made, share memory, and trace each other (in QEMU)
+        run: python3 tests/qemu/loaders_gate.py
+      - name: "Target: a Go program, plain and packed, its wiped config traced back to RC4 (MCP)"
+        run: GO_REQUIRED=1 python3 tests/qemu/go_gate.py
       - name: "Dynamically linked: a musl PIE and the distribution's lua5.4 with glibc (record, replay, gdb)"
         run: |
           sudo apt-get install -y lua5.4
@@ -174,6 +179,9 @@ jobs:
           QEMU_ACCEL=kvm bash tests/qemu/preempt_gate.sh
           make selftest QEMU_FLAGS="-m 256M -display none -no-reboot -enable-kvm -cpu host"
           QEMU_ACCEL=kvm python3 tests/qemu/timetravel_e2e.py
+          python3 tests/qemu/antidebug_gate.py
+          python3 tests/qemu/loaders_gate.py
+          GO_REQUIRED=1 python3 tests/qemu/go_gate.py
       - name: Heisenbug debugged backward over MCP and gdb (in QEMU)
         run: python3 tests/qemu/timetravel_e2e.py
       - name: Power cut and resume on the IDE disk (in QEMU)

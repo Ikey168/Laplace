@@ -32,6 +32,7 @@
 #define MEMFS_ROOT      1
 #define MEMFS_NAME_MAX  255
 #define MEMFS_PATH_MAX  4096
+#define MEMFS_LABEL     64
 #define MEMFS_PAGE_KNOWN 1ULL
 
 /* errno values returned negated (Linux numbering). */
@@ -79,6 +80,7 @@ typedef struct {
     uint32_t  npages;        /* capacity of pages[] */
     memfs_dirent_t* ents;    /* directories, in creation order */
     uint32_t  nents, cap;
+    char      label[MEMFS_LABEL];   /* what a file with no name says it is (memfd_create) */
 } memfs_inode_t;
 
 typedef struct {
@@ -115,18 +117,22 @@ int  memfs_parent(memfs_t* fs, uint32_t cwd, const char* path, uint32_t* dir, co
 int  memfs_create(memfs_t* fs, uint32_t cwd, const char* path, uint16_t type, uint16_t mode,
                   const char* target, uint32_t* ino);
 /* A regular file with no name (memfd_create): it lives while it is open. */
-int  memfs_create_unnamed(memfs_t* fs, uint16_t mode, uint32_t* ino);
+int  memfs_create_unnamed(memfs_t* fs, uint16_t mode, const char* label, uint32_t* ino);
+const char* memfs_label(memfs_t* fs, uint32_t ino);
 int  memfs_unlink(memfs_t* fs, uint32_t cwd, const char* path, bool dir);
 int  memfs_rename(memfs_t* fs, uint32_t cwd, const char* from, const char* to);
 int  memfs_link(memfs_t* fs, uint32_t cwd, const char* from, const char* to);
 
 int64_t memfs_read(memfs_t* fs, uint32_t ino, uint64_t off, void* buf, uint64_t len);
 int64_t memfs_write(memfs_t* fs, uint32_t ino, uint64_t off, const void* buf, uint64_t len);
-/* The file as a shared mapping has it: to the end of its last page. Bytes
- * stored past the end of the file are not in the file, but the page keeps them
+/* The file as a mapping has it: to the end of its last page. Bytes stored
+ * there past the end of the file are not in the file, but the page keeps them
  * for the next mapping, as Linux's page cache does (UPX runs code there). */
 int64_t memfs_map_read(memfs_t* fs, uint32_t ino, uint64_t off, void* buf, uint64_t len);
-int64_t memfs_map_write(memfs_t* fs, uint32_t ino, uint64_t off, const void* buf, uint64_t len);
+/* The entry of page `index`, for a shared mapping of its frame; 0 past the
+ * file's last page. create: a hole or a seed file's page gets its own frame.
+ * write: the caller is about to change it. */
+uint64_t memfs_map_page(memfs_t* fs, uint32_t ino, uint64_t index, bool create, bool write);
 int  memfs_truncate(memfs_t* fs, uint32_t ino, uint64_t size);
 int  memfs_readlink(memfs_t* fs, uint32_t ino, char* buf, uint32_t cap);
 int  memfs_stat(memfs_t* fs, uint32_t ino, memfs_stat_t* st);
@@ -135,8 +141,10 @@ int  memfs_set_mtime(memfs_t* fs, uint32_t ino, uint64_t ns);
 /* Directory entry `index` ("." is 0, ".." is 1): its inode and name. */
 int  memfs_dirent(memfs_t* fs, uint32_t dir, uint32_t index, uint32_t* ino, const char** name,
                   uint32_t* namelen);
-/* The absolute path of directory `ino`. Returns its length or -errno. */
+/* The absolute path of directory `ino`, or of any file by its first name.
+ * Returns its length or -errno. */
 int  memfs_path(memfs_t* fs, uint32_t ino, char* buf, uint32_t cap);
+int  memfs_file_path(memfs_t* fs, uint32_t ino, char* buf, uint32_t cap);
 /* Open-file references: an unlinked inode is freed with its last one. */
 void memfs_open_ref(memfs_t* fs, uint32_t ino, int delta);
 /* A regular file's bytes as one contiguous block, if it is an untouched seed

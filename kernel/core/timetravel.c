@@ -4,6 +4,7 @@
 #include "core/timetravel.h"
 #include "core/machine.h"
 #include "core/proc.h"
+#include "core/files.h"
 #include "core/mm.h"
 #include "core/console.h"
 #include "checkpoint.h"
@@ -794,6 +795,7 @@ int tt_resume_from_store(void) {
      * debuggers read their symbols from these binaries. */
     for (uint32_t i = 0; i < proc_count(); i++) {
         process_t* p = proc_at(i);
+        if (p->exe_ino) continue;          /* in the filesystem, which the keyframe pins */
         const lp_image_t* img = p->exe_path[0] ? proc_find_image(p->exe_path) : 0;
         if (p->exe_path[0] && (!img || proc_image_crc(img) != p->exe_crc)) {
             kprintf("timetravel: the recording ran %s, which this boot %s\n", p->exe_path,
@@ -1141,7 +1143,8 @@ int tt_reverse_continue(tt_hit_t* hit) {
  * Each epoch runs forward once, newest first, with hardware watchpoints on the
  * bytes. They are compared after every store that hits one, and at the start
  * of every segment, which sees what the kernel did while it handled the entry
- * (a read into them, an mmap that made them readable). */
+ * (a read into them, an mmap that made them readable). Only a segment that
+ * changed them is single-stepped, to find the instruction. */
 
 typedef struct {
     uint64_t v;
@@ -1156,6 +1159,7 @@ typedef struct {
     bool        found;
     uint64_t    segment;   /* the latest change: in the segment after this entry, */
     uint32_t    ordinal;   /*   at its ordinal-th hit; 0: the entry's handling */
+    uint64_t    insn;      /*   and where in it, when it was single-stepped */
     watch_val_t to;        /*   and what it left */
 } watch_t;
 
@@ -1181,9 +1185,13 @@ static void watch_look(watch_t* w, uint64_t segment, uint32_t ordinal) {
 static void watch_segment(void* c, uint64_t step) { watch_look((watch_t*)c, step, 0); }
 
 static void watch_hit(void* c, uint64_t segment, uint32_t ordinal, uint64_t insn, uint64_t dr6) {
-    (void)insn;
     (void)dr6;
-    watch_look((watch_t*)c, segment, ordinal);
+    watch_t* w = (watch_t*)c;
+    bool before = w->found;
+    w->found = false;
+    watch_look(w, segment, ordinal);
+    if (w->found) w->insn = insn;
+    w->found |= before;
 }
 
 /* Watchpoints are aligned: up to four cover any 8 bytes. */
@@ -1223,32 +1231,68 @@ static int step_to_change(watch_t* w, uint64_t epoch, uint64_t seg, uint64_t lim
     return last ? tt_goto(epoch, seg, last) : TT_BEGIN;
 }
 
+/* Run to entry `to` of the epoch with the watchpoints on, from where it is now. */
+static int watch_run(watch_t* w, uint64_t epoch, uint64_t to) {
+    uint64_t len;
+    if (!tt_epoch_len(epoch, &len)) return TT_ERR_JOURNAL;
+    w->found = false;
+    w->v = watch_probe(w);
+    machine_set_segment_hook(watch_segment, w);
+    machine_set_hit_hook(watch_hit, w);
+    machine_set_hwbp_active(true);
+    int rc = tt_drive(epoch, to, 0, len);
+    machine_set_hwbp_active(false);
+    machine_set_hit_hook(0, 0);
+    machine_set_segment_hook(0, 0);
+    return rc;
+}
+
+/* The latest change in (epoch, seg, 0) .. (epoch, seg, limit): the part of the
+ * segment before the current position. TT_BEGIN: none. */
+static int part_change(watch_t* w, uint64_t epoch, uint64_t seg, uint64_t limit) {
+    /* At full speed first: most segments have nothing to do with the bytes. */
+    uint64_t len;
+    int rc = tt_goto(epoch, seg, 0);
+    if (rc != TT_OK) return rc;
+    if (!tt_epoch_len(epoch, &len)) return TT_ERR_JOURNAL;
+    if (seg < len) {
+        rc = watch_run(w, epoch, seg + 1);
+        if (rc != TT_OK) return rc;
+        if (!w->found) return TT_BEGIN;
+        if ((rc = tt_goto(epoch, seg, 0)) != TT_OK) return rc;
+    }
+    w->found = false;
+    w->v = watch_probe(w);
+    machine_set_count_insns(true);
+    machine_set_segment_hook(watch_segment, w);
+    machine_set_hit_hook(watch_hit, w);
+    machine_set_hwbp_active(true);
+    rc = advance_to(epoch, seg, limit);
+    machine_set_hwbp_active(false);
+    machine_set_hit_hook(0, 0);
+    machine_set_segment_hook(0, 0);
+    machine_set_count_insns(false);
+    if (rc != TT_OK) return rc;
+    if (!w->found) return TT_BEGIN;
+    rc = tt_goto(epoch, seg, w->ordinal ? w->insn : 1);
+    if (rc == TT_OK && watch_same(watch_probe(w), w->to)) return TT_OK;
+    return step_to_change(w, epoch, seg, limit);
+}
+
 static int last_change(watch_t* w) {
     tt_pos_t p;
     tt_position(&p);
     int rc;
     if (!machine_at_entry()) {
         /* Inside a segment: the part of it that already ran comes first. */
-        rc = step_to_change(w, p.epoch, p.step, p.insn);
+        rc = part_change(w, p.epoch, p.step, p.insn);
         if (rc != TT_BEGIN) return rc;
     }
     uint64_t epoch = p.epoch, limit = p.step;
     for (;;) {
         if ((rc = tt_goto(epoch, 0, 0)) != TT_OK) return rc;
         w->found = false;
-        w->v = watch_probe(w);
-        if (limit) {
-            uint64_t len;
-            if (!tt_epoch_len(epoch, &len)) return TT_ERR_JOURNAL;
-            machine_set_segment_hook(watch_segment, w);
-            machine_set_hit_hook(watch_hit, w);
-            machine_set_hwbp_active(true);
-            rc = tt_drive(epoch, limit, 0, len);
-            machine_set_hwbp_active(false);
-            machine_set_hit_hook(0, 0);
-            machine_set_segment_hook(0, 0);
-            if (rc != TT_OK) return rc;
-        }
+        if (limit && (rc = watch_run(w, epoch, limit)) != TT_OK) return rc;
         if (w->found) break;
         if (!neighbour_epoch(epoch, false, &epoch)) {
             tt_window_t win;

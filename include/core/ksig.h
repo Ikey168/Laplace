@@ -11,7 +11,8 @@
  * x86-64 ABI (return address = sa_restorer, ucontext with sigcontext and the
  * signal mask, siginfo, and the x87/SSE/AVX state with the XSAVE markers),
  * and rt_sigreturn restores from it. A waiting process that a signal
- * interrupts returns -EINTR.
+ * interrupts returns -EINTR, or makes its call again: when no handler runs, and
+ * after a handler with SA_RESTART for the calls Linux restarts.
  *
  * Synchronous signals come from faults, at the faulting instruction: #PF ->
  * SIGSEGV with si_addr, #GP -> SIGSEGV, #DE/#MF/#XM -> SIGFPE, #UD ->
@@ -85,7 +86,7 @@ bool ksig_fault_handled(const process_t* p, uint32_t sig);
 typedef enum {
     KSIG_NONE = 0,      /* nothing to do */
     KSIG_DELIVERED,     /* a handler frame was built */
-    KSIG_KILLED,        /* the default action ended the process */
+    KSIG_KILLED,        /* the default action ended the process, or its tracer has it */
     KSIG_STOP           /* a core-dumping default action: stop the machine */
 } ksig_result_t;
 /* Deliver p's next pending signal, if any. *sig gets the signal. */
@@ -96,6 +97,13 @@ bool ksig_next_deadline(const process_t* p, uint64_t* deadline);
 /* Fire p's timers due at `now`; `fired(pid, index)` journals each. */
 void ksig_fire_due(process_t* p, uint64_t now, void (*fired)(uint32_t pid, uint32_t index));
 void ksig_fire(process_t* p, uint32_t index);
+
+/* ptrace: end t's wait as a signal would; give t a signal its tracer passed on
+ * (same: the one it stopped for, with its info); the
+ * siginfo_t of the signal t stopped for. */
+void ksig_interrupt(process_t* t);
+void ksig_resend(process_t* t, uint32_t sig, bool same);
+void ksig_info(const process_t* t, uint32_t sig, uint8_t si[128]);
 
 const char* ksig_name(uint32_t sig);
 

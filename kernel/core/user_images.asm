@@ -36,5 +36,6 @@ USER_IMAGE musl_httpd
 USER_IMAGE musl_netloop
 USER_IMAGE musl_wiped
 USER_IMAGE musl_antidebug
+USER_IMAGE musl_loaders
 
 section .note.GNU-stack noalloc noexec nowrite progbits

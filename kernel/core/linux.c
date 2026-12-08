@@ -9,6 +9,7 @@
 #include "core/vm.h"
 #include "core/files.h"
 #include "core/pctl.h"
+#include "core/procfs.h"
 #include "core/ksig.h"
 #include "core/console.h"
 #include "entropy_record.h"
@@ -35,14 +36,51 @@ static bool put_user(process_t* p, uint64_t uaddr, const void* src, uint64_t len
 /* ---- Identity and limits ---- */
 
 static int64_t sys_uname(process_t* p, uint64_t buf) {
-    static const char* fields[6] = { "Linux", "laplace", "6.1.0-laplace", "#1 Laplace",
-                                     "x86_64", "(none)" };
     char u[6 * 65];
     memset(u, 0, sizeof(u));
     for (int f = 0; f < 6; f++) {
-        for (int i = 0; fields[f][i] && i < 64; i++) u[f * 65 + i] = fields[f][i];
+        for (int i = 0; g_uname[f][i] && i < 64; i++) u[f * 65 + i] = g_uname[f][i];
     }
     return put_user(p, buf, u, sizeof(u)) ? 0 : err(LX_EFAULT);
+}
+
+static int64_t sys_sysinfo(process_t* p, uint64_t buf) {
+    uint64_t s[14];
+    memset(s, 0, sizeof(s));
+    s[0] = clock_monotonic_ns() / 1000000000ULL;
+    s[4] = (uint64_t)PROCFS_MEM_PAGES * PAGE_SIZE;           /* totalram, as /proc/meminfo has it */
+    s[5] = s[4] / 2;
+    s[10] = proc_count();                                    /* procs (16 bits) */
+    uint32_t unit = 1;
+    memcpy((uint8_t*)s + 104, &unit, 4);                     /* mem_unit */
+    return put_user(p, buf, s, 112) ? 0 : err(LX_EFAULT);
+}
+
+/* prctl: what libraries and runtimes set about themselves. */
+static int64_t sys_prctl(process_t* p, uint64_t op, uint64_t a) {
+    switch (op) {
+    case 1: case 4: case 38: case 0x59616d61:    /* PDEATHSIG, DUMPABLE, NO_NEW_PRIVS, Yama's PTRACER */
+        return 0;
+    case 3: return 1;                            /* GET_DUMPABLE */
+    case 15: {                                   /* SET_NAME */
+        char name[16];
+        memset(name, 0, sizeof(name));
+        for (int i = 0; i < 15; i++) {
+            if (!uaccess_read(p->address_space, a + (uint64_t)i, &name[i], 1)) return err(LX_EFAULT);
+            if (!name[i]) break;
+        }
+        memset(p->name, 0, sizeof(p->name));
+        memcpy(p->name, name, sizeof(name));
+        return 0;
+    }
+    case 16: {                                   /* GET_NAME */
+        char name[16];
+        memcpy(name, p->name, 15);
+        name[15] = 0;
+        return put_user(p, a, name, sizeof(name)) ? 0 : err(LX_EFAULT);
+    }
+    default: return err(LX_EINVAL);
+    }
 }
 
 static int64_t sys_prlimit(process_t* p, uint64_t resource, uint64_t old) {
@@ -218,6 +256,8 @@ lx_after_t linux_syscall(process_t* p) {
     case LX_getuid: case LX_geteuid: case LX_getgid: case LX_getegid:
                              r = 0; break;
     case LX_uname:           r = sys_uname(p, a0); break;
+    case 99:                 r = sys_sysinfo(p, a0); break;
+    case 157:                r = sys_prctl(p, a0, a1); break;
     case LX_arch_prctl:      r = sys_arch_prctl(p, a0, a1); break;
     case LX_set_tid_address: proc_arch(p)->clear_child_tid = a0; r = p->pid; break;
     case LX_set_robust_list: r = 0; break;

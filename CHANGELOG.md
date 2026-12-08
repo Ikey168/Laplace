@@ -6,15 +6,34 @@
   than once between two kernel entries. It landed on the first, so a page
   mapped and then filled was traced to the `mmap` or `brk`, not to the store.
   It uses hardware watchpoints, and also finds a store that puts back the value
-  the bytes had at the last kernel entry.
-- Timing `rdtsc` and `cpuid` no longer shows that they trap: the cost is taken
-  out of the counter and of every clock derived from it.
-- `ptrace`: `PTRACE_TRACEME` works once, as on Linux; attaching is refused.
-- `/proc/self` and `/proc/PID`: `status`, `comm`, `maps`, and `exe`.
-- `memfd_create`, `msync`, and writable shared mappings of files with no name:
-  UPX-packed programs run.
-- A new practical target in CI: a program that wipes its decrypted config
-  before it exits, traced back to the decrypting store.
+  the bytes had at the last kernel entry. It no longer single-steps code that did
+  not touch the bytes: three to five times faster in a race between threads.
+- Watchpoints and `watch_last_write` follow shared memory into other processes.
+- Timing no longer shows the recorder. What trapping `rdtsc` and `cpuid` and
+  recording system calls cost is taken out of the counter and of every clock
+  derived from it, and short code shows no more than such code takes, from the
+  first reading on.
+- Programs run files made in the machine: ones they wrote, deleted while they
+  run, memfds (`/proc/self/fd/N`, `execveat`), and scripts. `/proc/PID/exe` leads
+  to the program, with a name or without.
+- `MAP_SHARED` is shared: between processes, between mappings, and with the file,
+  named or not, or with no file. Futexes work in it.
+- `ptrace`: one process traces another (see `include/core/ptrace.h`).
+  `process_vm_readv`, `process_vm_writev`, `/proc/PID/mem`.
+- A program's own trap flag and `int1` replay. A replay swallowed the trap.
+- Go programs run: `eventfd`, edge-triggered `epoll`, `epoll` entries that go
+  with their file, `prctl`, `waitid`, `clone` as Go and `posix_spawn` call it,
+  `SA_RESTART`, and calls that go on after a signal nobody handles.
+- `/proc` has what programs commonly read about processes and the machine, and
+  directories; `uname` and `cpuid` do not say the machine is Laplace or virtual.
+- `memfd_create` and `msync`: UPX-packed programs run.
+- Fixed: a replay could miss a preemption point under TCG after an instruction
+  that leaves flags undefined (`bt`, shifts), as QEMU computes them differently
+  in a replay.
+- Fixed: when every process waited and two deadlines passed close together, a
+  replay could run the wrong process first.
+- New practical targets in CI: a program that wipes its decrypted config before
+  it exits, traced back to the decrypting store, in C and in Go.
 
 ## 0.1.0
 

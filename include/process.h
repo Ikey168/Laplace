@@ -177,6 +177,7 @@ typedef struct process {
     /* The executable (#240): its path and a CRC of its image. */
     char     exe_path[64];
     uint32_t exe_crc;
+    uint32_t exe_ino;                   /* the file it runs; 0: embedded in the kernel */
     /* Open files, cwd, umask (#247): include/core/files.h. */
     void*    files;
     /* Blocked (#246): why, on what, and until when (monotonic ns; 0: no

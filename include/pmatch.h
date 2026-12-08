@@ -4,7 +4,7 @@
  * process at the interrupted instruction. No counter says how far it got, so
  * the point is described by state instead:
  *
- *   - the general registers, rip, and the arithmetic flags;
+ *   - the general registers, rip, and the flags;
  *   - the FS and GS bases and a checksum of the x87/SSE/AVX state;
  *   - a hash of every page the process may have written since its last kernel
  *     entry: the pages whose dirty bit the CPU set since the previous
@@ -40,8 +40,14 @@ enum {
     PM_RIP, PM_RFLAGS,
     PM_NREGS
 };
-/* CF PF AF ZF SF DF OF: the flags a program can observe. */
+/* CF PF AF ZF SF DF OF: the flags a program can observe. A match asks only for
+ * DF. Many instructions leave some of the arithmetic ones undefined (BT, the
+ * shifts, multiplication), and QEMU's TCG then computes them by where its
+ * translated blocks end, which a replay's breakpoints move. The replay takes
+ * them from the record: with everything else equal, the state is then the
+ * recorded one. */
 #define PM_RFLAGS_MASK 0xED5ULL
+#define PM_RFLAGS_MATCH 0x400ULL
 
 #define PM_PAGE 4096u
 

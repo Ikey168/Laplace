@@ -47,33 +47,35 @@ extern const uint8_t user_image_musl_httpd[], user_image_musl_httpd_end[];
 extern const uint8_t user_image_musl_netloop[], user_image_musl_netloop_end[];
 extern const uint8_t user_image_musl_wiped[], user_image_musl_wiped_end[];
 extern const uint8_t user_image_musl_antidebug[], user_image_musl_antidebug_end[];
+extern const uint8_t user_image_musl_loaders[], user_image_musl_loaders_end[];
 
 static const lp_image_t g_images[] = {
-    { "heisenbug", user_image_heisenbug, user_image_heisenbug_end, false },
-    { "noise",     user_image_noise,     user_image_noise_end, false },
-    { "counter",   user_image_counter,   user_image_counter_end, false },
-    { "hello",     user_image_hello,     user_image_hello_end, false },
-    { "tscprobe",  user_image_tscprobe,  user_image_tscprobe_end, false },
-    { "rdrandleak", user_image_rdrandleak, user_image_rdrandleak_end, false },
-    { "fpuprobe",  user_image_fpuprobe,  user_image_fpuprobe_end, false },
-    { "musl_hello", user_image_musl_hello, user_image_musl_hello_end, true },
-    { "musl_sysprobe", user_image_musl_sysprobe, user_image_musl_sysprobe_end, true },
-    { "musl_vmprobe", user_image_musl_vmprobe, user_image_musl_vmprobe_end, true },
-    { "musl_bigmem", user_image_musl_bigmem, user_image_musl_bigmem_end, true },
-    { "musl_fileprobe", user_image_musl_fileprobe, user_image_musl_fileprobe_end, true },
-    { "musl_inputprobe", user_image_musl_inputprobe, user_image_musl_inputprobe_end, true },
-    { "musl_sleeper", user_image_musl_sleeper, user_image_musl_sleeper_end, true },
-    { "musl_forkexec", user_image_musl_forkexec, user_image_musl_forkexec_end, true },
-    { "musl_sigprobe", user_image_musl_sigprobe, user_image_musl_sigprobe_end, true },
-    { "musl_spinner", user_image_musl_spinner, user_image_musl_spinner_end, true },
-    { "musl_threads", user_image_musl_threads, user_image_musl_threads_end, true },
-    { "musl_benchcpu", user_image_musl_benchcpu, user_image_musl_benchcpu_end, true },
-    { "musl_benchalloc", user_image_musl_benchalloc, user_image_musl_benchalloc_end, true },
-    { "musl_pipeline", user_image_musl_pipeline, user_image_musl_pipeline_end, true },
-    { "musl_httpd", user_image_musl_httpd, user_image_musl_httpd_end, true },
-    { "musl_netloop", user_image_musl_netloop, user_image_musl_netloop_end, true },
-    { "musl_wiped", user_image_musl_wiped, user_image_musl_wiped_end, true },
-    { "musl_antidebug", user_image_musl_antidebug, user_image_musl_antidebug_end, true },
+    { "heisenbug", user_image_heisenbug, user_image_heisenbug_end, false, 0 },
+    { "noise",     user_image_noise,     user_image_noise_end, false, 0 },
+    { "counter",   user_image_counter,   user_image_counter_end, false, 0 },
+    { "hello",     user_image_hello,     user_image_hello_end, false, 0 },
+    { "tscprobe",  user_image_tscprobe,  user_image_tscprobe_end, false, 0 },
+    { "rdrandleak", user_image_rdrandleak, user_image_rdrandleak_end, false, 0 },
+    { "fpuprobe",  user_image_fpuprobe,  user_image_fpuprobe_end, false, 0 },
+    { "musl_hello", user_image_musl_hello, user_image_musl_hello_end, true, 0 },
+    { "musl_sysprobe", user_image_musl_sysprobe, user_image_musl_sysprobe_end, true, 0 },
+    { "musl_vmprobe", user_image_musl_vmprobe, user_image_musl_vmprobe_end, true, 0 },
+    { "musl_bigmem", user_image_musl_bigmem, user_image_musl_bigmem_end, true, 0 },
+    { "musl_fileprobe", user_image_musl_fileprobe, user_image_musl_fileprobe_end, true, 0 },
+    { "musl_inputprobe", user_image_musl_inputprobe, user_image_musl_inputprobe_end, true, 0 },
+    { "musl_sleeper", user_image_musl_sleeper, user_image_musl_sleeper_end, true, 0 },
+    { "musl_forkexec", user_image_musl_forkexec, user_image_musl_forkexec_end, true, 0 },
+    { "musl_sigprobe", user_image_musl_sigprobe, user_image_musl_sigprobe_end, true, 0 },
+    { "musl_spinner", user_image_musl_spinner, user_image_musl_spinner_end, true, 0 },
+    { "musl_threads", user_image_musl_threads, user_image_musl_threads_end, true, 0 },
+    { "musl_benchcpu", user_image_musl_benchcpu, user_image_musl_benchcpu_end, true, 0 },
+    { "musl_benchalloc", user_image_musl_benchalloc, user_image_musl_benchalloc_end, true, 0 },
+    { "musl_pipeline", user_image_musl_pipeline, user_image_musl_pipeline_end, true, 0 },
+    { "musl_httpd", user_image_musl_httpd, user_image_musl_httpd_end, true, 0 },
+    { "musl_netloop", user_image_musl_netloop, user_image_musl_netloop_end, true, 0 },
+    { "musl_wiped", user_image_musl_wiped, user_image_musl_wiped_end, true, 0 },
+    { "musl_antidebug", user_image_musl_antidebug, user_image_musl_antidebug_end, true, 0 },
+    { "musl_loaders", user_image_musl_loaders, user_image_musl_loaders_end, true, 0 },
 };
 
 const lp_image_t* proc_images(uint32_t* count) {
@@ -107,6 +109,7 @@ void proc_register_modules(const uint32_t* mbi) {
         img->start = (const uint8_t*)P2V(m[0]);
         img->end = (const uint8_t*)P2V(m[1]);
         img->linux_abi = true;
+        img->ino = 0;
         kprintf("boot: module %s (%lu bytes)\n", path, (uint64_t)m[1] - m[0]);
     }
 }
@@ -153,7 +156,16 @@ const lp_image_t* proc_seed_module(const char* root) {
     return 0;
 }
 
+bool proc_image_read(const lp_image_t* img, uint64_t off, void* buf, uint64_t len) {
+    uint64_t size = (uint64_t)(img->end - img->start);
+    if (off > size || len > size - off) return false;
+    if (!img->start) return len == 0 || files_image_read(img->ino, off, buf, len);
+    memcpy(buf, img->start + off, len);
+    return true;
+}
+
 uint32_t proc_image_crc(const lp_image_t* img) {
+    if (!img->start) return 0;             /* made in the machine: the keyframes have it */
     return snapshot_crc32(0, img->start, (uint32_t)(img->end - img->start));
 }
 
@@ -348,6 +360,7 @@ typedef struct {
     const char* const* argv;
     uint32_t           envc;
     const char* const* envp;
+    const char*        file;       /* AT_EXECFN */
 } proc_args_t;
 
 static uint64_t push_str(ustack_t* u, const char* str) {
@@ -368,9 +381,14 @@ static bool linux_initial_stack(process_t* p, const elf64_ehdr_t* eh, uint64_t p
     uint32_t argc = a->argc < MAX_ARGS ? a->argc : MAX_ARGS;
     uint32_t envc = a->envc < MAX_ARGS ? a->envc : MAX_ARGS;
     uint64_t argp[MAX_ARGS], envq[MAX_ARGS];
-    for (uint32_t i = 0; i < envc; i++) envq[i] = push_str(&u, a->envp[i]);
-    for (uint32_t i = 0; i < argc; i++) argp[i] = push_str(&u, a->argv[i]);
-    uint64_t exec_ptr = argc ? argp[0] : push_str(&u, p->name);
+    /* The strings lie in order, arguments then environment: /proc/PID/cmdline
+     * and environ read them there. */
+    uint64_t exec_ptr = push_str(&u, a->file);
+    uint64_t env_end = u.sp;
+    for (uint32_t i = envc; i-- > 0;) envq[i] = push_str(&u, a->envp[i]);
+    uint64_t arg_end = u.sp;
+    for (uint32_t i = argc; i-- > 0;) argp[i] = push_str(&u, a->argv[i]);
+    uint64_t arg_start = u.sp;
     uint64_t plat_ptr = push_str(&u, "x86_64");
     uint8_t rnd[16];
     kentropy_fill(rnd, sizeof(rnd));
@@ -399,6 +417,9 @@ static bool linux_initial_stack(process_t* p, const elf64_ehdr_t* eh, uint64_t p
     arch->at_entry = base + eh->entry;
     arch->at_base = interp_base;
     arch->at_phnum = eh->phnum;
+    arch->arg_start = arg_start;
+    arch->arg_end = arg_end;
+    arch->env_end = env_end;
     push_u64(&u, 0);
     for (uint32_t i = envc; i-- > 0;) push_u64(&u, envq[i]);
     push_u64(&u, 0);
@@ -414,32 +435,44 @@ static bool linux_initial_stack(process_t* p, const elf64_ehdr_t* eh, uint64_t p
 /* The dynamic loader (#254): just above the mmap area, below the stack. */
 #define INTERP_BASE  LP_MMAP_TOP
 
-static bool elf_ok(const uint8_t* img, uint64_t size) {
-    const elf64_ehdr_t* eh = (const elf64_ehdr_t*)img;
-    return size >= sizeof(*eh) && eh->ident[0] == 0x7F && eh->ident[1] == 'E' && eh->ident[2] == 'L' &&
-           eh->ident[3] == 'F' && eh->ident[4] == 2 && eh->machine == 62 /* EM_X86_64 */ &&
-           eh->phoff + (uint64_t)eh->phnum * eh->phentsize <= size;
+#define MAX_PHDRS    64
+
+typedef struct {
+    const lp_image_t* img;
+    elf64_ehdr_t      eh;
+    elf64_phdr_t      ph[MAX_PHDRS];
+} elf_t;
+
+static bool elf_open(elf_t* e, const lp_image_t* img) {
+    e->img = img;
+    elf64_ehdr_t* eh = &e->eh;
+    return proc_image_read(img, 0, eh, sizeof(*eh)) && eh->ident[0] == 0x7F && eh->ident[1] == 'E' &&
+           eh->ident[2] == 'L' && eh->ident[3] == 'F' && eh->ident[4] == 2 && eh->machine == 62 /* EM_X86_64 */ &&
+           (eh->type == 2 || eh->type == ET_DYN) && eh->phentsize == sizeof(elf64_phdr_t) && eh->phnum <= MAX_PHDRS &&
+           proc_image_read(img, eh->phoff, e->ph, (uint64_t)eh->phnum * sizeof(elf64_phdr_t));
 }
 
 /* Map an ELF image's PT_LOAD segments at `base` and copy their bytes. The
  * program headers' address (if a segment holds them) and the page after
  * the highest segment are returned. */
-static bool map_segments(vm_space_t* s, const uint8_t* img, uint64_t size, uint64_t base,
-                         const char* what, uint64_t* phdr_va, uint64_t* top) {
-    const elf64_ehdr_t* eh = (const elf64_ehdr_t*)img;
+static bool map_segments(vm_space_t* s, const elf_t* e, uint64_t base, const char* what, uint64_t* phdr_va,
+                         uint64_t* top) {
+    const elf64_ehdr_t* eh = &e->eh;
     for (uint16_t i = 0; i < eh->phnum; i++) {
-        const elf64_phdr_t* ph = (const elf64_phdr_t*)(img + eh->phoff + (uint64_t)i * eh->phentsize);
+        const elf64_phdr_t* ph = &e->ph[i];
         if (ph->type != PT_LOAD || ph->memsz == 0) continue;
-        if (phdr_va && eh->phoff >= ph->offset && eh->phoff < ph->offset + ph->filesz) {
+        if (phdr_va && eh->phoff >= ph->offset && eh->phoff - ph->offset < ph->filesz) {
             *phdr_va = base + ph->vaddr + (eh->phoff - ph->offset);
         }
+        /* The file may be a program's own making: no sum may wrap. */
         uint64_t vaddr = base + ph->vaddr;
-        if (vaddr < LP_USER_BASE || vaddr + ph->memsz > LP_USER_END ||
-            ph->offset + ph->filesz > size) {
+        if (ph->vaddr >= LP_USER_END || ph->memsz >= LP_USER_END || vaddr < LP_USER_BASE ||
+            vaddr + ph->memsz > LP_USER_END || ph->filesz > ph->memsz) {
             return false;
         }
         uint64_t start = vaddr & ~0xFFFULL;
         uint64_t end = PAGE_ALIGN(vaddr + ph->memsz);
+        if ((end - start) / PAGE_SIZE > pmm_free_frames()) return false;
         if (end > *top) *top = end;
         bool writable = (ph->flags & PF_W) != 0;
         uint32_t rflags = VMM_FLAG_READ | VMM_FLAG_USER |
@@ -460,17 +493,18 @@ static bool map_segments(vm_space_t* s, const uint8_t* img, uint64_t size, uint6
             uint64_t va = vaddr + off;
             uint64_t chunk = PAGE_SIZE - (va & 0xFFF);
             if (chunk > ph->filesz - off) chunk = ph->filesz - off;
-            memcpy(P2V(vmm_get_physical_addr(s, va)), img + ph->offset + off, chunk);
+            if (!proc_image_read(e->img, ph->offset + off, P2V(vmm_get_physical_addr(s, va)), chunk)) return false;
             off += chunk;
         }
     }
     return true;
 }
 
-static bool load_elf(process_t* p, const uint8_t* img, uint64_t size, bool linux_abi,
-                     const proc_args_t* args) {
-    if (!elf_ok(img, size)) return false;
-    const elf64_ehdr_t* eh = (const elf64_ehdr_t*)img;
+static bool load_elf(process_t* p, const lp_image_t* img, const proc_args_t* args) {
+    static elf_t prog, ld;
+    bool linux_abi = img->linux_abi;
+    if (!elf_open(&prog, img)) return false;
+    const elf64_ehdr_t* eh = &prog.eh;
     vm_space_t* s = p->address_space;
     uint64_t phdr_va = 0;
     uint64_t brk = 0;             /* the page after the highest segment */
@@ -480,29 +514,24 @@ static bool load_elf(process_t* p, const uint8_t* img, uint64_t size, bool linux
      * filesystem, and the program starts there. */
     const lp_image_t* interp = 0;
     for (uint16_t i = 0; i < eh->phnum; i++) {
-        const elf64_phdr_t* ph = (const elf64_phdr_t*)(img + eh->phoff + (uint64_t)i * eh->phentsize);
+        const elf64_phdr_t* ph = &prog.ph[i];
         if (ph->type != PT_INTERP) continue;
         char path[128];
         uint64_t n = ph->filesz < sizeof(path) ? ph->filesz : sizeof(path) - 1;
-        if (!linux_abi || ph->offset + n > size) return false;
-        memcpy(path, img + ph->offset, n);
+        if (!linux_abi || !proc_image_read(img, ph->offset, path, n)) return false;
         path[n] = 0;
         interp = files_find_image(path);
-        if (!interp || !elf_ok(interp->start, (uint64_t)(interp->end - interp->start)) ||
-            ((const elf64_ehdr_t*)interp->start)->type != ET_DYN) {
+        if (!interp || !elf_open(&ld, interp) || ld.eh.type != ET_DYN) {
             kprintf("load: %s needs the dynamic loader %s, which is not in the filesystem\n", p->name, path);
             return false;
         }
     }
-    if (!map_segments(s, img, size, base, "text", &phdr_va, &brk)) return false;
+    if (!map_segments(s, &prog, base, "text", &phdr_va, &brk)) return false;
     uint64_t entry = base + eh->entry;
     if (interp) {
         uint64_t itop = 0;
-        if (!map_segments(s, interp->start, (uint64_t)(interp->end - interp->start), INTERP_BASE, "interp",
-                          0, &itop)) {
-            return false;
-        }
-        entry = INTERP_BASE + ((const elf64_ehdr_t*)interp->start)->entry;
+        if (!map_segments(s, &ld, INTERP_BASE, "interp", 0, &itop)) return false;
+        entry = INTERP_BASE + ld.eh.entry;
     }
     /* Stack. A Linux program's is 8 MiB at the top of the lower half, its
      * pages mapped as they are touched (#239); an embedded program's is a few
@@ -537,9 +566,8 @@ process_t* proc_spawn_args(const lp_image_t* image, uint32_t argc, const char* c
                            uint32_t envc, const char* const* envp) {
     process_t* p = proc_alloc(g_next_pid, basename_of(image->name));
     if (!p) return 0;
-    proc_args_t args = { argc, argv, envc, envp };
-    if (!load_elf(p, image->start, (uint64_t)(image->end - image->start), image->linux_abi,
-                  &args)) {
+    proc_args_t args = { argc, argv, envc, envp, image->name };
+    if (!load_elf(p, image, &args)) {
         vmm_destroy_address_space(p->address_space);
         kfree(p->arch_block);
         kfree(p);
@@ -573,8 +601,8 @@ int proc_exec(process_t* p, const lp_image_t* image, uint32_t argc, const char* 
     saved_ctx = p->context;
     memcpy(&saved_arch, p->arch, sizeof(saved_arch));
     p->address_space = fresh;
-    proc_args_t args = { argc, argv, envc, envp };
-    if (!load_elf(p, image->start, (uint64_t)(image->end - image->start), image->linux_abi, &args)) {
+    proc_args_t args = { argc, argv, envc, envp, image->name };
+    if (!load_elf(p, image, &args)) {
         p->address_space = old;
         vmm_destroy_address_space(fresh);
         p->context = saved_ctx;
@@ -584,16 +612,11 @@ int proc_exec(process_t* p, const lp_image_t* image, uint32_t argc, const char* 
         p->stack_end = saved_stack[2];
         return -8;                                   /* ENOEXEC */
     }
-    /* New TLS and FPU state; the break load_elf set stays. */
+    /* New TLS and FPU state; what load_elf set and its tracer stay. */
     lp_arch_t* a = proc_arch(p);
-    uint64_t brk_start = a->brk_start, brk_cur = a->brk_cur;
-    uint32_t traced = a->traced;
     machine_fpu_forget(p);
-    memset(a, 0, sizeof(*a));
+    a->fs_base = a->gs_base = a->clear_child_tid = 0;
     fpu_area_init(a->fpu);
-    a->brk_start = brk_start;
-    a->brk_cur = brk_cur;
-    a->traced = traced;
     vmm_destroy_address_space(old);
     const char* base = basename_of(image->name);
     memset(p->name, 0, sizeof(p->name));
@@ -628,7 +651,10 @@ void ctx_to_frame(const process_context_t* c, trap_frame_t* f) {
     f->rsi = c->rsi; f->rdi = c->rdi; f->rbp = c->rbp; f->rsp = c->rsp;
     f->r8 = c->r8;   f->r9 = c->r9;   f->r10 = c->r10; f->r11 = c->r11;
     f->r12 = c->r12; f->r13 = c->r13; f->r14 = c->r14; f->r15 = c->r15;
-    f->rip = c->rip;
+    /* A program can be sent anywhere (an entry point it made up, a signal frame,
+     * its tracer). IRETQ to an address that is not canonical would fault here
+     * and not there: the first address past user memory is, and is never mapped. */
+    f->rip = c->rip < LP_USER_END ? c->rip : LP_USER_END;
     /* User mode always runs with interrupts on and IOPL 0. */
     f->rflags = (c->rflags & ~0x3000ULL) | RFLAGS_IF | 0x2;
     f->cs = SEL_UCODE;

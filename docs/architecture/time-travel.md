@@ -46,10 +46,14 @@ entropy (`SYS_RANDOM`) system calls go through `ktime_read()` and
 emulated from `ktime_read()`; with CPUID faulting, user `cpuid` raises #GP too
 and is answered from a masked table captured in every keyframe's kernel state
 (#241). Each emulated instruction is a kernel entry, so a step. The trap would
-show in the counter, so the counter every clock reads (`clock_tsc()`) stands
-still while an instruction is emulated, and leaves out the trap in and out and
-the interrupts, keyframes, and copy-on-write faults between two emulations
-(`kernel/core/clock.c`). The journal holds the values the program saw, so a
+show in the counter, and the cost of recording system calls too, so the counter
+every clock reads (`kernel/core/clock.c`) passes over both for a program that
+reads it, and over the interrupts, keyframes, and copy-on-write faults in
+between. What is left is the program's own code, as measured. When that is a
+short run with no loop in it, which the kernel sees by decoding it
+(`kernel/insn.c`), the counter shows no more than such a run takes: measuring
+would also show a TLB miss after the trap, the host taking the CPU away, or QEMU
+translating the code. The journal holds the values the program saw, so a
 replay needs none of this. Everything else
 a program observes is a function of its memory and registers, so re-executing
 from a keyframe with the journal reproduces the run exactly, unless it
@@ -136,7 +140,9 @@ process-table checksum. A wake caused by another process's call is
 deterministic. A deadline passing is an input: while recording, the kernel
 compares deadlines with the clock at every entry and while idle, wakes the
 process, and journals the wake (a `kio_event`) with the step it was delivered
-at; a replay delivers it at that step and never waits. When nothing can run,
+at; a replay delivers it at that step and never waits. Wakes at an entry and
+while the machine idles before it have the same step, so the event also says
+which round it belongs to. When nothing can run,
 the kernel halts with interrupts enabled until a wake is due or a debugger
 asks to stop: idle time adds no steps. `nanosleep` and `clock_nanosleep` use
 this; futexes, `wait4`, `poll`, and console input reuse it.
@@ -148,11 +154,29 @@ the first write copies the frame. Snapshot COW and fork COW meet in one
 write-fault path (`vmm_user_write_fault`): the keyframe image is captured
 first, then the frame is unshared; a keyframe stores a shared frame in one
 pool slot. `execve` loads through the loader into a fresh address space,
-then closes close-on-exec descriptors. An exiting process with a living
+then closes close-on-exec descriptors. The program can be any file in the
+machine's filesystem, one with no name left included: the process holds the inode,
+and the keyframe the file. An exiting process with a living
 parent stays a zombie (pid and wait status) until `wait4` reaps it, and a
 parent already waiting is woken at once; orphans go to pid 1. The pid
 counter, the parent links, the zombies' statuses, and the wait4 operands are
 kernel state.
+
+**Shared memory** (`include/core/files.h`). A `MAP_SHARED` region maps the file's
+own frames (anonymous shared memory is a file with no name), so a store is at once
+in the file and in every mapping. The pages are the file's in keyframes, checksums,
+and the unchanged-or-not tracking: a keyframe write-protects every mapping, and the
+first store after it tells the file. A restore maps none of them, and touching one
+again is not a step. A preemption point's record covers pages a file got inside
+the segment. Futexes there wait on (file, offset), and watchpoints are armed in
+every process at the addresses its mappings have for the watched bytes.
+
+**Tracing** (`include/core/ptrace.h`). A tracee that stops is blocked like any
+waiting process, and what it stopped for is in its context record. A system call
+stop happens before the call: the process makes it again when it runs on. The
+trap that ends a single step is a kernel entry in the recording; a replay, which
+single-steps for its own reasons, tells the two apart, and does the same for a
+program that sets its own trap flag.
 
 **Threads** (#251, `include/core/pctl.h`). A thread is a process-table
 entry of its own (registers, extended state, FS base, signal mask and
@@ -163,8 +187,8 @@ uses it), the procs section records each thread's group and restores the
 threads into one space, and the "files" section writes a shared table once.
 Preemption between threads at any instruction is #245's, so a lost update
 between two threads is recorded and replayed like any other interleaving.
-futex waits block in WAIT_FUTEX on (address space, address) and wake in
-table order.
+futex waits block in WAIT_FUTEX on (address space, address), or in shared memory
+on (file, offset), and wake in table order.
 
 **Signals** (#250, `include/core/ksig.h`). Each process has 64 actions, a
 blocked and a pending set (with each pending signal's siginfo), an alternate
@@ -299,7 +323,8 @@ segment. `watch_last_write` arms watchpoints on the bytes and compares them afte
 every store that hits one, and at the start of every segment, which sees what
 the kernel changed while it handled the entry (a `read` into them, an `mmap`
 that made them readable). It lands on the latest change, also when the bytes
-changed several times, or changed and changed back, between two entries.
+changed several times, or changed and changed back, between two entries. Only a
+segment that changed them is single-stepped.
 
 **Front ends.** When the machine stops (a failed assertion, a fault, the last
 exit, or a debugger request) the debug monitor (`kernel/core/monitor.c`) serves

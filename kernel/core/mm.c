@@ -3,6 +3,8 @@
 
 #include "core/mm.h"
 #include "core/cpu.h"
+#include "core/files.h"
+#include "core/timetravel.h"
 #include "core/vm.h"
 #include "core/kfpages.h"
 #include "core/console.h"
@@ -422,6 +424,14 @@ bool vmm_user_write_fault(vm_space_t* space, uint64_t va) {
     uint64_t page = va & ~0xFFFULL;
     pte_t* pte = vmm_get_page_table(space, page, PT_LEVEL, false);
     if (!pte || !(*pte & PAGE_PRESENT) || !(*pte & PAGE_USER)) return false;
+    if (*pte & PAGE_FILE) {
+        /* A shared mapping's first store since a keyframe. */
+        vm_region_t* r = vmm_find_region(space, page);
+        if (!r || !(r->flags & VMM_FLAG_WRITE) || !files_shared_frame(r, page, true)) return false;
+        *pte |= PAGE_WRITABLE;
+        if (space == g_current) invlpg(page);
+        return true;
+    }
     if (!(*pte & (PAGE_SNAPSHOT_COW | PAGE_FORK_COW))) return false;
     if (*pte & PAGE_SNAPSHOT_COW) {
         kfp_before_write(space, page);
@@ -445,10 +455,12 @@ bool vmm_user_write_fault(vm_space_t* space, uint64_t va) {
 int vmm_unmap_page(vm_space_t* space, uint64_t va) {
     pte_t* pte = vmm_get_page_table(space, va & ~0xFFFULL, PT_LEVEL, false);
     if (!pte || !(*pte & PAGE_PRESENT)) return -1;
-    frame_put(*pte & LP_PTE_ADDR_MASK);
+    if (!(*pte & PAGE_FILE)) {
+        frame_put(*pte & LP_PTE_ADDR_MASK);
+        space->page_count--;
+    }
     *pte = 0;
     if (space == g_current) invlpg(va);
-    space->page_count--;
     return 0;
 }
 
@@ -506,6 +518,7 @@ void vmm_for_each_pte(vm_space_t* space, vmm_pte_fn fn, void* ctx) {
 
 void vmm_destroy_address_space(vm_space_t* space) {
     if (!space || space == &g_kernel_space) return;
+    files_space_gone(space);
     if (g_current == space) vmm_switch_address_space(0);
     pte_t* pml4 = space->pml4_virt;
     for (int i4 = 0; i4 < 256; i4++) {
@@ -518,7 +531,7 @@ void vmm_destroy_address_space(vm_space_t* space) {
                 if (!(pd[i2] & PAGE_PRESENT)) continue;
                 pte_t* pt = table_at(pd[i2]);
                 for (int i1 = 0; i1 < 512; i1++) {
-                    if (pt[i1] & PAGE_PRESENT) frame_put(pt[i1] & LP_PTE_ADDR_MASK);
+                    if ((pt[i1] & PAGE_PRESENT) && !(pt[i1] & PAGE_FILE)) frame_put(pt[i1] & LP_PTE_ADDR_MASK);
                 }
                 pmm_free(pd[i2] & LP_PTE_ADDR_MASK);
             }
@@ -577,15 +590,53 @@ bool uaccess_read(vm_space_t* space, uint64_t uaddr, void* dst, uint64_t len) {
         uint64_t chunk = PAGE_SIZE - (uaddr & 0xFFF);
         if (chunk > len) chunk = len;
         if (!pte || !(*pte & PAGE_PRESENT)) {
-            /* Not touched yet: it reads as zeros, and reading it (a system
-             * call's argument, a debugger) leaves it untouched (#239). */
+            /* Not touched yet: it reads as zeros, or as the file it maps, and
+             * reading it (a system call's argument, a debugger) leaves it
+             * untouched (#239). */
             if (!vm_zero_backed(space, uaddr)) return false;
-            memset(d, 0, chunk);
+            vm_region_t* r = vmm_find_region(space, uaddr);
+            if (!files_shared_region(r)) memset(d, 0, chunk);
+            else if (!files_shared_read(r, uaddr, d, chunk)) return false;
         } else {
             if (!(*pte & PAGE_USER)) return false;
             memcpy(d, P2V((*pte & LP_PTE_ADDR_MASK) | (uaddr & 0xFFF)), chunk);
         }
         d += chunk;
+        uaddr += chunk;
+        len -= chunk;
+    }
+    return true;
+}
+
+/* Write whatever the protection says, as a debugger does: a read-only page gets
+ * its own copy and stays read-only. */
+bool uaccess_poke(vm_space_t* space, uint64_t uaddr, const void* src, uint64_t len) {
+    const uint8_t* s = (const uint8_t*)src;
+    while (len) {
+        uint64_t chunk = PAGE_SIZE - (uaddr & 0xFFF);
+        if (chunk > len) chunk = len;
+        vm_region_t* r = vmm_find_region(space, uaddr);
+        if (!r || !(vm_pte_flags(r) & PAGE_USER)) return false;
+        if (r->flags & VMM_FLAG_WRITE) {
+            if (!uaccess_write(space, uaddr, s, chunk)) return false;
+        } else {
+            if (files_shared_region(r) || !vm_fault_in(space, uaddr, false)) return false;
+            pte_t* pte = vmm_get_page_table(space, uaddr & ~0xFFFULL, PT_LEVEL, false);
+            tt_before_mapping_change();              /* a pending keyframe has the old bytes */
+            uint64_t old = *pte & LP_PTE_ADDR_MASK;
+            if (frame_shared(old)) {
+                uint64_t n = pmm_alloc();
+                if (!n) return false;
+                memcpy(P2V(n), P2V(old), PAGE_SIZE);
+                frame_put(old);
+                *pte = (*pte & ~LP_PTE_ADDR_MASK) | n;
+            }
+            *pte &= ~(pte_t)(PAGE_FORK_COW | PAGE_KF_KNOWN | PAGE_SNAPSHOT_COW);
+            kfp_page_added();
+            if (space == g_current) invlpg(uaddr);
+            memcpy(P2V((*pte & LP_PTE_ADDR_MASK) | (uaddr & 0xFFF)), s, chunk);
+        }
+        s += chunk;
         uaddr += chunk;
         len -= chunk;
     }

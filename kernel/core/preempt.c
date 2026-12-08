@@ -7,6 +7,7 @@
 #include "core/mm.h"
 #include "core/proc.h"
 #include "core/fpu.h"
+#include "core/files.h"
 #include "core/console.h"
 #include "iorec.h"
 #include "crc32_ieee.h"
@@ -204,7 +205,12 @@ bool preempt_rep_forward(process_t* p, process_context_t* c) {
 /* A page as the record saw it: present or not (uaccess_read would give an
  * untouched page as zeros, but the record tells the two apart). */
 static bool read_page(void* ctx, uint64_t va, uint8_t* page) {
-    pte_t* pte = vmm_get_page_table(((process_t*)ctx)->address_space, va, PT_LEVEL, false);
+    vm_space_t* s = ((process_t*)ctx)->address_space;
+    pte_t* pte = vmm_get_page_table(s, va, PT_LEVEL, false);
+    vm_region_t* r = vmm_find_region(s, va);
+    if (r && files_shared_region(r)) {                 /* mapped here yet or not */
+        return files_shared_exists(r, va) && files_shared_read(r, va, page, PM_PAGE);
+    }
     if (!pte || !(*pte & PAGE_PRESENT) || !(*pte & PAGE_USER)) return false;
     memcpy(page, P2V(*pte & LP_PTE_ADDR_MASK), PM_PAGE);
     return true;
@@ -243,6 +249,10 @@ static void note_miss(process_t* p, const pm_state_t* s) {
     g_cyc.mem = mem;
     g_cyc.have = true;
     g_cyc.have_mem = same;
+}
+
+void preempt_take_flags(process_context_t* c) {
+    if (g_armed) c->rflags = (c->rflags & ~PM_RFLAGS_MASK) | (g_view.hdr.regs[PM_RFLAGS] & PM_RFLAGS_MASK);
 }
 
 bool preempt_cycled(void) {

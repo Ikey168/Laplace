@@ -44,6 +44,8 @@ bool          preempt_armed(uint64_t* step);
 
 /* Replay: is p, with registers `c`, at the armed point? */
 pm_verdict_t  preempt_check(process_t* p, const process_context_t* c);
+/* Replay, at the matched point: the flags the record has (include/pmatch.h). */
+void          preempt_take_flags(process_context_t* c);
 /* Replay: the checks show the process looping through states it already
  * had, so it can never reach the point. Journals the divergence (reported
  * in "inputs"); the caller stops the replay. */
