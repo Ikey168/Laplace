@@ -7,6 +7,7 @@
 #include "core/timetravel.h"
 #include "core/console.h"
 #include "core/kfpages.h"
+#include "core/files.h"
 
 void* memcpy(void* dst, const void* src, size_t n);
 
@@ -109,6 +110,7 @@ static bool remove_range(vm_space_t* s, uint64_t lo, uint64_t hi) {
     while (r) {
         vm_region_t* n = r->next;
         if (r->start_addr >= lo && r->end_addr <= hi) {
+            if (files_shared_region(r)) files_shared_sync(s, r->start_addr, r->end_addr);
             unmap_pages(s, r->start_addr, r->end_addr);
             unlink_region(s, r);
         }
@@ -270,7 +272,7 @@ int64_t vm_mremap(process_t* p, uint64_t old, uint64_t old_len, uint64_t new_len
         r->end_addr = old + new_len;   /* grow in place */
         return (int64_t)old;
     }
-    if (!(flags & MREMAP_MAYMOVE)) return err(LX_ENOMEM);
+    if (!(flags & MREMAP_MAYMOVE) || files_shared_region(r)) return err(LX_ENOMEM);
     uint64_t at = find_gap(s, new_len);
     if (!at) return err(LX_ENOMEM);
     if (!split_at(s, old) || !split_at(s, old + old_len)) return err(LX_ENOMEM);

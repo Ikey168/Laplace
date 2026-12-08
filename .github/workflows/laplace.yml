@@ -155,6 +155,12 @@ jobs:
         run: python3 tests/qemu/targets_gate.py lua
       - name: "Target: the SQLite shell creating, filling, and querying a database file"
         run: python3 tests/qemu/targets_gate.py sqlite
+      - name: "Target: a config wiped before exit, traced back to the store that decrypted it (MCP)"
+        run: python3 tests/qemu/targets_gate.py wiped
+      - name: Programs that look for a debugger find none; a UPX-packed one is debugged backward (in QEMU)
+        run: |
+          sudo apt-get install -y upx-ucl
+          UPX_REQUIRED=1 python3 tests/qemu/antidebug_gate.py
       - name: "Dynamically linked: a musl PIE and the distribution's lua5.4 with glibc (record, replay, gdb)"
         run: |
           sudo apt-get install -y lua5.4

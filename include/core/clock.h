@@ -12,6 +12,7 @@
 #define CORE_CLOCK_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 typedef struct {
     uint64_t tsc_hz;
@@ -29,6 +30,25 @@ void clock_set_base(const clock_base_t* b);   /* keyframe restore */
 void clock_reanchor(uint64_t now_ns);
 /* Monotonic nanoseconds now, without journaling (keyframe bookkeeping only). */
 uint64_t clock_now_unrecorded(void);
+
+/* The time stamp counter every clock is derived from, live. User RDTSC,
+ * RDTSCP, and CPUID trap (#241), which takes thousands of cycles where the CPU
+ * takes tens, and programs measure that to find a debugger. This counter
+ * stands still while the kernel emulates them, and the trap itself (the least
+ * time ever seen between two emulations with only user code between) is taken
+ * out too, and so are the interrupts and recorder's page faults between two
+ * emulations. Programs also wait by reading the counter in a loop: after 65536
+ * reads with no system call the counter runs at its real rate.
+ *
+ * Around each emulation, recording only: begin (entered: the CPU's counter at
+ * the trap), clock_emul_tsc for the value to return, end on the way out. A trap
+ * that is not a kernel entry is an interruption, any other entry a break. */
+uint64_t clock_tsc(void);
+void     clock_emul_begin(uint32_t pid, uint64_t entered, bool cpuid);
+uint64_t clock_emul_tsc(void);
+void     clock_emul_end(uint32_t pid, bool cpuid);
+void     clock_emul_interrupted(uint64_t entered);
+void     clock_emul_break(bool syscall);
 
 /* Monotonic nanoseconds for a TSC value. */
 uint64_t clock_tsc_to_ns(uint64_t tsc);

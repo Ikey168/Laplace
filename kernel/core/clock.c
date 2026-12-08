@@ -6,6 +6,65 @@
 
 static clock_base_t g_base;
 
+/* ---- The machine's time stamp counter ----
+ *
+ * The CPU's, less what recording adds between two emulated reads. Every clock
+ * reads it, so what is hidden from one is hidden from all. */
+
+#define TSC_READ_CYCLES   24          /* what back-to-back reads show on a CPU */
+#define CPUID_CYCLES      90
+#define TRAP_CYCLES_MAX   6000        /* the most a trap in and out is taken to cost */
+#define EMUL_RUN_MAX      65536       /* a longer run of reads is waiting, not measuring */
+
+static uint64_t g_hidden;             /* cycles taken out so far */
+/* The least seen between two emulations, by what trapped: RDTSC, CPUID (under
+ * KVM the CPUID itself leaves the guest first). */
+static uint64_t g_trap[2] = { TRAP_CYCLES_MAX, TRAP_CYCLES_MAX };
+static uint64_t g_emul_at;            /* the counter at the emulation in progress */
+static uint64_t g_emul_last;          /* and where the last one left it */
+static uint32_t g_emul_pid;           /* ran on from an emulation, no entry since; 0: none */
+static uint32_t g_emul_run;
+
+uint64_t clock_tsc(void) { return rdtsc() - g_hidden; }
+
+/* Make the counter read `to` when the CPU's reads `cpu`; never less hidden. */
+static void set_counter(uint64_t cpu, uint64_t to) {
+    if (cpu - to > g_hidden) g_hidden = cpu - to;
+}
+
+void clock_emul_begin(uint32_t pid, uint64_t entered, bool cpuid) {
+    uint64_t at = entered - g_hidden;
+    if (g_emul_pid == pid && g_emul_run < EMUL_RUN_MAX) {
+        uint64_t gap = at > g_emul_last ? at - g_emul_last : 0;
+        if (gap < g_trap[cpuid]) g_trap[cpuid] = gap;
+        set_counter(entered, g_emul_last + gap - g_trap[cpuid] + TSC_READ_CYCLES);
+        at = entered - g_hidden;
+    }
+    g_emul_at = at;
+    g_emul_run++;
+}
+
+uint64_t clock_emul_tsc(void) { return g_emul_at; }
+
+void clock_emul_end(uint32_t pid, bool cpuid) {
+    uint64_t out = rdtsc();
+    g_emul_pid = pid;
+    if (g_emul_run < EMUL_RUN_MAX) set_counter(out, g_emul_at + (cpuid ? CPUID_CYCLES - TSC_READ_CYCLES : 0));
+    g_emul_last = out - g_hidden;
+}
+
+void clock_emul_interrupted(uint64_t entered) {
+    if (!g_emul_pid || g_emul_run >= EMUL_RUN_MAX) return;
+    uint64_t at = entered - g_hidden, trap = g_trap[0] < TRAP_CYCLES_MAX ? g_trap[0] : 0;
+    at = at > g_emul_last + trap ? at - trap : g_emul_last;
+    set_counter(rdtsc(), at);
+}
+
+void clock_emul_break(bool syscall) {
+    g_emul_pid = 0;
+    if (syscall) g_emul_run = 0;
+}
+
 /* ---- TSC frequency: count TSC ticks over 50 ms of PIT channel 2 ---- */
 
 static uint64_t calibrate_tsc(void) {
@@ -60,7 +119,7 @@ static uint64_t read_rtc_ns(void) {
 void clock_init(void) {
     g_base.tsc_hz = calibrate_tsc();
     g_base.wall0_ns = read_rtc_ns();
-    g_base.tsc0 = rdtsc();
+    g_base.tsc0 = clock_tsc();
     g_base.ns0 = 0;
 }
 
@@ -69,7 +128,7 @@ void clock_set_base(const clock_base_t* b) { if (b->tsc_hz) g_base = *b; }
 
 void clock_reanchor(uint64_t now_ns) {
     g_base.tsc_hz = calibrate_tsc();
-    g_base.tsc0 = rdtsc();
+    g_base.tsc0 = clock_tsc();
     g_base.ns0 = now_ns;
 }
 
@@ -79,7 +138,7 @@ uint64_t clock_tsc_to_ns(uint64_t tsc) {
            ((d % g_base.tsc_hz) * 1000000000ULL) / g_base.tsc_hz;
 }
 
-uint64_t clock_now_unrecorded(void) { return clock_tsc_to_ns(rdtsc()); }
+uint64_t clock_now_unrecorded(void) { return clock_tsc_to_ns(clock_tsc()); }
 
 uint64_t clock_monotonic_ns(void) { return clock_tsc_to_ns(ktime_read()); }
 uint64_t clock_realtime_ns(void) { return g_base.wall0_ns + clock_tsc_to_ns(ktime_read()); }

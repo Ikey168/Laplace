@@ -1136,79 +1136,151 @@ int tt_reverse_continue(tt_hit_t* hit) {
     return rc == TT_OK ? TT_BEGIN : rc;
 }
 
-/* ---- Last change to a range of user memory (MCP watch_last_write) ---- */
+/* ---- Last change to a range of user memory (MCP watch_last_write) ----
+ *
+ * Each epoch runs forward once, newest first, with hardware watchpoints on the
+ * bytes. They are compared after every store that hits one, and at the start
+ * of every segment, which sees what the kernel did while it handled the entry
+ * (a read into them, an mmap that made them readable). */
 
 typedef struct {
-    uint32_t pid;
-    uint64_t addr;
-    uint32_t len;
+    uint64_t v;
+    bool     mapped;
+} watch_val_t;
+
+typedef struct {
+    uint32_t    pid;
+    uint64_t    addr;
+    uint32_t    len;
+    watch_val_t v;         /* the bytes now */
+    bool        found;
+    uint64_t    segment;   /* the latest change: in the segment after this entry, */
+    uint32_t    ordinal;   /*   at its ordinal-th hit; 0: the entry's handling */
+    watch_val_t to;        /*   and what it left */
 } watch_t;
 
-static uint64_t watch_probe(void* c) {
-    watch_t* w = (watch_t*)c;
+static watch_val_t watch_probe(const watch_t* w) {
     process_t* p = proc_by_pid(w->pid);
-    uint64_t v = 0;
-    if (!p || !uaccess_read(p->address_space, w->addr, &v, w->len)) return ~0ULL;
-    return v;
+    watch_val_t r = { 0, false };
+    r.mapped = p && uaccess_read(p->address_space, w->addr, &r.v, w->len);
+    if (!r.mapped) r.v = 0;
+    return r;
+}
+
+static bool watch_same(watch_val_t a, watch_val_t b) { return a.v == b.v && a.mapped == b.mapped; }
+
+static void watch_look(watch_t* w, uint64_t segment, uint32_t ordinal) {
+    watch_val_t now = watch_probe(w);
+    if (watch_same(now, w->v)) return;
+    w->v = w->to = now;
+    w->found = true;
+    w->segment = segment;
+    w->ordinal = ordinal;
+}
+
+static void watch_segment(void* c, uint64_t step) { watch_look((watch_t*)c, step, 0); }
+
+static void watch_hit(void* c, uint64_t segment, uint32_t ordinal, uint64_t insn, uint64_t dr6) {
+    (void)insn;
+    (void)dr6;
+    watch_look((watch_t*)c, segment, ordinal);
+}
+
+/* Watchpoints are aligned: up to four cover any 8 bytes. */
+static void watch_arm(const watch_t* w, uint32_t tgid) {
+    machine_clear_hwbps();
+    int slot = 0;
+    for (uint64_t a = w->addr, end = a + w->len; a < end && slot < MACHINE_MAX_HWBP;) {
+        uint32_t n = 8;
+        while ((a & (n - 1)) || a + n > end) n /= 2;
+        machine_hwbp_t b;
+        memset(&b, 0, sizeof(b));
+        b.active = true;
+        b.pid = tgid;
+        b.addr = a;
+        b.len = n;
+        b.kind = 1;                                /* data writes */
+        machine_set_hwbp(slot++, &b);
+        a += n;
+    }
+}
+
+/* The latest change in (epoch, seg, 0) .. (epoch, seg, limit), or to the end of
+ * the segment, by single-stepping it. TT_BEGIN: none. */
+static int step_to_change(watch_t* w, uint64_t epoch, uint64_t seg, uint64_t limit) {
+    int rc = tt_goto(epoch, seg, 0);
+    if (rc != TT_OK) return rc;
+    uint64_t last = 0;
+    watch_val_t v = watch_probe(w);
+    for (uint64_t i = 1; i <= limit; i++) {
+        rc = advance_to(epoch, seg, i);
+        if (rc == TT_SEGMENT_ENDED) break;
+        if (rc != TT_OK) return rc;
+        watch_val_t now = watch_probe(w);
+        if (!watch_same(now, v)) last = i;
+        v = now;
+    }
+    return last ? tt_goto(epoch, seg, last) : TT_BEGIN;
+}
+
+static int last_change(watch_t* w) {
+    tt_pos_t p;
+    tt_position(&p);
+    int rc;
+    if (!machine_at_entry()) {
+        /* Inside a segment: the part of it that already ran comes first. */
+        rc = step_to_change(w, p.epoch, p.step, p.insn);
+        if (rc != TT_BEGIN) return rc;
+    }
+    uint64_t epoch = p.epoch, limit = p.step;
+    for (;;) {
+        if ((rc = tt_goto(epoch, 0, 0)) != TT_OK) return rc;
+        w->found = false;
+        w->v = watch_probe(w);
+        if (limit) {
+            uint64_t len;
+            if (!tt_epoch_len(epoch, &len)) return TT_ERR_JOURNAL;
+            machine_set_segment_hook(watch_segment, w);
+            machine_set_hit_hook(watch_hit, w);
+            machine_set_hwbp_active(true);
+            rc = tt_drive(epoch, limit, 0, len);
+            machine_set_hwbp_active(false);
+            machine_set_hit_hook(0, 0);
+            machine_set_segment_hook(0, 0);
+            if (rc != TT_OK) return rc;
+        }
+        if (w->found) break;
+        if (!neighbour_epoch(epoch, false, &epoch)) {
+            tt_window_t win;
+            if (!tt_window(&win)) return TT_ERR_STATE;
+            rc = tt_goto(win.oldest, 0, 0);
+            return rc == TT_OK ? TT_BEGIN : rc;
+        }
+        if (!tt_epoch_len(epoch, &limit)) return TT_ERR_JOURNAL;
+    }
+    if (w->ordinal == 0) return tt_goto(epoch, w->segment, 1);
+    rc = locate_hit(epoch, w->segment, w->ordinal, 0);
+    if (rc == TT_OK && watch_same(watch_probe(w), w->to)) return TT_OK;
+    /* A CPU may report a string instruction's stores in groups, and other
+     * groups when it is single-stepped: look at every instruction. */
+    rc = step_to_change(w, epoch, w->segment, ~0ULL);
+    return rc == TT_BEGIN ? TT_ERR_REPLAY : rc;
 }
 
 int tt_last_change(uint32_t pid, uint64_t addr, uint32_t len, tt_pos_t* where) {
     if (len == 0 || len > 8) return TT_ERR_RANGE;
-    watch_t w = { pid, addr, len };
-    int rc;
-    if (!machine_at_entry()) {
-        /* Inside a segment: the latest change may be in the part of it that
-         * already ran. Walk it forward from its entry. */
-        tt_pos_t p;
-        tt_position(&p);
-        if ((rc = tt_goto(p.epoch, p.step, 0)) != TT_OK) return rc;
-        uint64_t v = watch_probe(&w), last = 0;
-        for (uint64_t i = 1; i <= p.insn; i++) {
-            if ((rc = advance_to(p.epoch, p.step, i)) != TT_OK) return rc;
-            uint64_t now = watch_probe(&w);
-            if (now != v) last = i;
-            v = now;
-        }
-        if (last) {
-            if ((rc = tt_goto(p.epoch, p.step, last)) != TT_OK) return rc;
-            tt_position(where);
-            return TT_OK;
-        }
-        /* Unchanged since entry p.step: search the whole steps before it. */
-        if ((rc = tt_goto(p.epoch, p.step, 0)) != TT_OK) return rc;
-    }
-    kreverse_set_position(machine_epoch(), machine_step());
-    reverse_pos_t hit;
-    rc = krevbreak_watchpoint(watch_probe, &w, &hit);
-    if (rc == REVBREAK_NOT_FOUND) return TT_BEGIN;
-    if (rc != REVBREAK_OK) return TT_ERR_REPLAY;
-
-    /* The value first differs at entry hit.offset; it was written in the
-     * segment before it (while the previous entry was handled, or by an
-     * instruction after it). Refine to the exact position. */
-    uint64_t epoch = hit.epoch, seg;
-    if (hit.offset > 0) {
-        seg = hit.offset - 1;
-    } else {
-        uint64_t prev = epoch, plen = 0;
-        do {
-            if (!neighbour_epoch(prev, false, &prev) || !tt_epoch_len(prev, &plen)) {
-                tt_position(where);
-                return TT_OK;   /* cannot see before the oldest keyframe */
-            }
-        } while (plen == 0);
-        epoch = prev;
-        seg = plen - 1;
-    }
-    rc = tt_goto(epoch, seg, 0);
+    watch_t w;
+    memset(&w, 0, sizeof(w));
+    w.pid = pid;
+    w.addr = addr;
+    w.len = len;
+    process_t* p = proc_by_pid(pid);
+    machine_hwbp_t saved[MACHINE_MAX_HWBP];      /* a debugger's own */
+    machine_get_hwbps(saved);
+    watch_arm(&w, p ? p->tgid : pid);
+    int rc = last_change(&w);
+    machine_put_hwbps(saved);
     if (rc != TT_OK) return rc;
-    uint64_t old = watch_probe(&w);
-    for (uint64_t i = 1;; i++) {
-        rc = advance_to(epoch, seg, i);
-        if (rc == TT_SEGMENT_ENDED) break;   /* changed by the next entry itself */
-        if (rc != TT_OK) return rc;
-        if (watch_probe(&w) != old) break;
-    }
     tt_position(where);
     kreverse_set_position(machine_epoch(), machine_step());
     return TT_OK;

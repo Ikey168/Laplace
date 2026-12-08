@@ -12,6 +12,9 @@
  * /dev/null, /dev/zero, /dev/urandom (journaled entropy), or an end of a
  * pipe (#249; a 16 KiB buffer, writes up to 4 KiB atomic).
  *
+ * /proc has what programs read about processes: status, comm, maps, and the
+ * exe link, under /proc/self and /proc/PID. Opening one takes its text then.
+ *
  * Blocking (#249): a read of an empty console or pipe, a write to a full
  * pipe, and poll/ppoll/select/pselect6 with nothing ready block the process.
  * Whenever a pipe or the console changes, every such call is tried again for
@@ -33,6 +36,7 @@
 #include <stdbool.h>
 #include "process.h"
 #include "core/proc.h"
+#include "vmm.h"
 
 #define KS_ID_FS     6
 #define KS_ID_FILES  7
@@ -56,6 +60,16 @@ void files_exec(process_t* p);
  * FILES_SWITCHED when the call blocked the process. */
 bool files_syscall(process_t* p, uint64_t nr, int64_t* ret);
 #define FILES_SWITCHED INT64_MIN
+
+/* Writable shared file mappings, for files with no name (memfd_create): packers
+ * unpack through one. The region has its own pages, kept in step with the file
+ * for the process that mapped it: written back by msync, munmap, and before
+ * that process reads or maps the file; its write()s reach the mapping. Other
+ * processes do not see the mapping change, and a fork's child gets a private
+ * copy. The region's name ties it to the file ("@", inode, address of the
+ * file's start), so keyframes, splits, and merges carry it. */
+bool files_shared_region(const vm_region_t* r);
+void files_shared_sync(vm_space_t* s, uint64_t lo, uint64_t hi);
 
 /* Blocked reads, writes, and polls try again (the console got input). */
 void files_retry_waiters(void);

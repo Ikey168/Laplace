@@ -63,10 +63,16 @@ n=$(recorded "$out")
 if [ -n "$n" ] && [ "$n" -gt 0 ]; then echo "[ok] $n preemption points recorded"; else echo "[FAIL] no preemption points"; fail=1; fi
 check "$out" "selftest: verify rc=0: [0-9]+ epochs replayed, 0 diverged" "a loop where only memory changes replays byte-exact"
 
-out=$(boot "run=\"musl_spinner rep A $((200 * KR))\",\"musl_spinner compute B $((300000 * K))\" interval=10 keyframes=64")
-show rep "$out"
-reps=$(echo "$out" | sed -nE 's/.*\(([0-9]+) inside string instructions, [0-9]+ pages.*/\1/p')
-found=$(echo "$out" | sed -nE 's/.*found [0-9]+ by state \(([0-9]+) inside string.*/\1/p')
+# Whether a tick lands inside a copy is chance (here 1 run in 8 had none): up to
+# five recordings until one does. Each must replay byte-exact.
+for attempt in 1 2 3 4 5; do
+    out=$(boot "run=\"musl_spinner rep A $((200 * KR))\",\"musl_spinner compute B $((300000 * K))\" interval=10 keyframes=64")
+    show rep "$out"
+    reps=$(echo "$out" | sed -nE 's/.*\(([0-9]+) inside string instructions, [0-9]+ pages.*/\1/p')
+    found=$(echo "$out" | sed -nE 's/.*found [0-9]+ by state \(([0-9]+) inside string.*/\1/p')
+    [ "${reps:-0}" -eq 0 ] || break
+    echo "$out" | grep -qE "selftest: verify rc=0: [0-9]+ epochs replayed, 0 diverged" || break
+done
 if [ -n "$reps" ] && [ "$reps" -gt 0 ] && [ -n "$found" ] && [ "$found" -gt 0 ]; then
     echo "[ok] $reps points inside rep movsb recorded; replays found $found of them again"
 else

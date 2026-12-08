@@ -160,6 +160,24 @@ int main(void) {
           memfs_lookup(&fs, MEMFS_ROOT, "/tmp/open.txt", true, &ino2) == -MEMFS_ENOENT &&
           memfs_read(&fs, keep, 0, buf, 10) == 10, "an unlinked file lives while open");
 
+    /* --- unnamed files, and what a mapping stores past the end --- */
+    uint32_t un;
+    CHECK(memfs_create_unnamed(&fs, 0700, &un) == 0, "a file with no name");
+    memfs_open_ref(&fs, un, 1);
+    memfs_write(&fs, un, 0, "abc", 3);
+    memfs_stat_t us;
+    CHECK(memfs_map_write(&fs, un, 2, "CDE", 3) == 3 && memfs_stat(&fs, un, &us) == 0 && us.size == 3,
+          "a mapping's store past the end does not grow the file");
+    CHECK(memfs_read(&fs, un, 0, buf, 10) == 3 && memcmp(buf, "abC", 3) == 0, "read stops at the end");
+    CHECK(memfs_map_read(&fs, un, 0, buf, 5) == 5 && memcmp(buf, "abCDE", 5) == 0,
+          "the next mapping has the bytes past it");
+    CHECK(memfs_map_write(&fs, un, 4096, "x", 1) == 0, "there is nothing past the last page");
+    memfs_write(&fs, un, 5, "z", 1);
+    CHECK(memfs_read(&fs, un, 0, buf, 10) == 6 && memcmp(buf, "abC\0\0z", 6) == 0,
+          "a file that grows over them has zeros");
+    memfs_open_ref(&fs, un, -1);
+    CHECK(memfs_stat(&fs, un, &us) < 0, "it goes with its last open reference");
+
     /* --- 4/5. keyframes --- */
     pages_t taken = { .n = 0 };
     int pages_before = g_live_pages;

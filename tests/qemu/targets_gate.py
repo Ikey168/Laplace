@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Gates for practical targets (#256): hello world, Lua, and SQLite.
+"""Gates for practical targets (#256): hello world, Lua, SQLite, and a program
+that wipes its decrypted config before it exits.
 
 Each target is an unmodified static musl program. For each one:
 
@@ -15,7 +16,7 @@ Each target is an unmodified static musl program. For each one:
 
 The pthreads race, the fourth target, is tests/qemu/threads_gate.sh.
 
-Usage: tests/qemu/targets_gate.py [hello|lua|sqlite ...]   (default: all)
+Usage: tests/qemu/targets_gate.py [hello|lua|sqlite|wiped ...]   (default: all)
 """
 
 import json
@@ -167,7 +168,7 @@ def symbols(elf):
 
 def replay_checks(tag, initrd, append, mem="512M"):
     out = record_and_verify(initrd, append, mem)
-    show(tag, out, r"^(hello|lua:|rows|first|after|random|pages|ok$)|selftest: (window|inputs|verify rc)")
+    show(tag, out, r"^(hello|lua:|wiped:|rows|first|after|random|pages|ok$)|selftest: (window|inputs|verify rc)")
     check(re.search(r"selftest: verify rc=0: [0-9]+ epochs replayed, 0 diverged", out) is not None,
           f"{tag}: every retained epoch replays byte-exact")
     for kind in ("clock", "entropy"):
@@ -277,15 +278,60 @@ def gate_sqlite():
         os.unlink(seed)
 
 
+def gate_wiped():
+    elf = os.path.join(ROOT, "build", "user", "musl_wiped.elf")
+    run = "run=musl_wiped interval=20 keyframes=64"
+    out = replay_checks("wiped", None, run)
+    check("wiped: beacon answered with 3 bytes, server 0, config zeroed" in out, "wiped: the program's output")
+    want = b"/gate?campaign=mock-0001&t=s3cr3"
+    syms = symbols(elf)
+    lo, sz = syms["decrypt"]
+    m = Machine(None, run)
+    try:
+        mcp = Mcp(m.mcp_port)
+
+        def config(n=len(want)):
+            r = re.search(r"bytes=([0-9a-f]+)", mcp.tool("read_memory", pid=1, addr=cfg, len=n))
+            return bytes.fromhex(r.group(1)) if r else None
+
+        at = mcp.tool("where")
+        end = {"epoch": field(at, "epoch"), "offset": field(at, "offset")}
+        cfg = field(mcp.tool("read_memory", pid=1, addr=syms["g_config"][0], len=8), "u64")
+        check(config() == bytes(len(want)), "wiped: at the end the config is zeros")
+        last = len(want) - 1
+        mcp.tool("watch_last_write", pid=1, addr=cfg, len=1)
+        mcp.tool("reverse_stepi")
+        check(config() == want, "wiped: one instruction before the wipe the config is whole")
+        # mmap made the byte readable and decrypt stored it in one segment:
+        # the store is the later change.
+        hit = mcp.tool("watch_last_write", pid=1, addr=cfg + last, len=1)
+        check(lo <= (field(hit, "rip") or 0) < lo + sz,
+              "wiped: MCP watch_last_write lands in decrypt, not on the mmap before it")
+        check(config() == want, "wiped: ... where the last byte has just been stored")
+        mcp.tool("reverse_stepi")
+        check(config() == want[:last] + b"\0", "wiped: ... and one instruction earlier it was not")
+        mcp.tool("rewind_to", **end)
+        lo, sz = syms["flip"]
+        hit = mcp.tool("watch_last_write", pid=1, addr=syms["g_flip"][0], len=4)
+        now = field(mcp.tool("read_memory", pid=1, addr=syms["g_flip"][0], len=4), "u32")
+        mcp.tool("reverse_stepi")
+        was = field(mcp.tool("read_memory", pid=1, addr=syms["g_flip"][0], len=4), "u32")
+        check(lo <= (field(hit, "rip") or 0) <= lo + sz and (was, now) == (9, 7),
+              "wiped: a store that puts a value back, with no kernel entry since it changed, is found")
+        mcp.close()
+    finally:
+        m.close()
+
+
 def main():
-    gates = {"hello": gate_hello, "lua": gate_lua, "sqlite": gate_sqlite}
+    gates = {"hello": gate_hello, "lua": gate_lua, "sqlite": gate_sqlite, "wiped": gate_wiped}
     for name in (sys.argv[1:] or list(gates)):
         print(f"--- {name}", flush=True)
         gates[name]()
     if FAILS:
         print(f"FAILED: {FAILS} check(s)")
         return 1
-    print("PASSED: hello, Lua, and SQLite record, replay byte-exact, catch sabotage, and debug backward over MCP and gdb")
+    print(f"PASSED: {', '.join(sys.argv[1:] or gates)}: record, replay byte-exact, catch sabotage, and debug backward over MCP and gdb")
     return 0
 
 

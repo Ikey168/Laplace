@@ -194,6 +194,96 @@ static void pipe_end_closed(uint32_t id, bool write_end) {
     }
 }
 
+/* ---- Shared mappings of unnamed files (include/core/files.h) ---- */
+
+bool files_shared_region(const vm_region_t* r) { return r->name[0] == '@'; }
+
+static uint64_t from_hex(const char* s, int n) {
+    uint64_t v = 0;
+    for (int i = 0; i < n; i++) v = v << 4 | (uint64_t)(s[i] <= '9' ? s[i] - '0' : s[i] - 'a' + 10);
+    return v;
+}
+
+static void to_hex(char* s, int n, uint64_t v) {
+    while (n--) { s[n] = "0123456789abcdef"[v & 15]; v >>= 4; }
+}
+
+#define SHARED_INO_MAX 0xFFFFFu       /* five digits; nine more for the page number */
+
+static void shared_attach(vm_region_t* r, uint32_t ino, uint64_t off) {
+    memset(r->name, 0, sizeof(r->name));
+    r->name[0] = '@';
+    to_hex(r->name + 1, 5, ino);
+    to_hex(r->name + 6, 9, (r->start_addr - off) >> 12);
+}
+
+static uint32_t shared_ino(const vm_region_t* r) { return (uint32_t)from_hex(r->name + 1, 5); }
+static uint64_t shared_off(const vm_region_t* r, uint64_t va) {
+    return va - (from_hex(r->name + 6, 9) << 12);
+}
+
+/* The file is gone: its mappings are plain memory now. */
+static void shared_detach(uint32_t ino) {
+    for (uint32_t i = 0; i < proc_count(); i++) {
+        vm_space_t* s = proc_at(i)->address_space;
+        for (vm_region_t* r = s ? s->regions : 0; r; r = r->next) {
+            if (!files_shared_region(r) || shared_ino(r) != ino) continue;
+            memset(r->name, 0, sizeof(r->name));
+            memcpy(r->name, "mmap", 4);
+        }
+    }
+}
+
+void files_shared_sync(vm_space_t* s, uint64_t lo, uint64_t hi) {
+    for (vm_region_t* r = s->regions; r; r = r->next) {
+        if (!files_shared_region(r) || r->end_addr <= lo || r->start_addr >= hi) continue;
+        uint64_t a = r->start_addr > lo ? r->start_addr : lo, end = r->end_addr < hi ? r->end_addr : hi;
+        uint32_t ino = shared_ino(r);
+        memfs_stat_t st;
+        if (memfs_stat(&g_fs, ino, &st) < 0) continue;
+        while (a < end) {
+            uint8_t mem[512], file[512];
+            uint64_t off = shared_off(r, a), n = end - a < sizeof(mem) ? end - a : sizeof(mem);
+            if (off >= PAGE_ALIGN(st.size)) break;
+            if (!uaccess_read(s, a, mem, n)) break;
+            bool same = memfs_map_read(&g_fs, ino, off, file, n) == (int64_t)n;
+            for (uint64_t i = 0; same && i < n; i++) same = mem[i] == file[i];
+            if (!same) memfs_map_write(&g_fs, ino, off, mem, n);
+            a += n;
+        }
+    }
+}
+
+static vm_region_t* shared_find(process_t* p, uint32_t ino) {
+    for (vm_region_t* r = p->address_space->regions; r; r = r->next) {
+        if (files_shared_region(r) && shared_ino(r) == ino) return r;
+    }
+    return 0;
+}
+
+/* Before p uses the file: what it stored through its mapping is in it. */
+static void shared_to_file(process_t* p, uint32_t ino) {
+    if (shared_find(p, ino)) files_shared_sync(p->address_space, 0, ~0ULL);
+}
+
+/* After p wrote file bytes [off, off + len): they are in its mapping. */
+static void file_to_shared(process_t* p, uint32_t ino, uint64_t off, uint64_t len) {
+    for (vm_region_t* r = p->address_space->regions; r; r = r->next) {
+        if (!files_shared_region(r) || shared_ino(r) != ino) continue;
+        for (uint64_t done = 0; done < len;) {
+            uint8_t b[512];
+            uint64_t n = len - done < sizeof(b) ? len - done : sizeof(b);
+            uint64_t va = off + done - shared_off(r, 0);
+            uint64_t page_left = 4096 - (va & 0xFFF);
+            if (n > page_left) n = page_left;
+            if (va >= r->start_addr && va < r->end_addr && memfs_read(&g_fs, ino, off + done, b, n) == (int64_t)n) {
+                uaccess_write(p->address_space, va, b, n);
+            }
+            done += n;
+        }
+    }
+}
+
 static int32_t of_alloc(uint32_t kind, uint32_t ino, uint32_t flags) {
     uint32_t id = 0;
     while (id < g_nof && g_of[id].refs) id++;
@@ -222,7 +312,11 @@ static void of_put(int32_t id) {
     if (id < 0 || (uint32_t)id >= g_nof || !g_of[id].refs) return;
     ofile_t* o = &g_of[id];
     if (--o->refs) return;
-    if (o->kind == OF_FILE || o->kind == OF_DIR) memfs_open_ref(&g_fs, o->ino, -1);
+    if (o->kind == OF_FILE || o->kind == OF_DIR) {
+        memfs_open_ref(&g_fs, o->ino, -1);
+        memfs_stat_t st;
+        if (memfs_stat(&g_fs, o->ino, &st) < 0) shared_detach(o->ino);   /* it was the file's last */
+    }
     if (o->kind == OF_PIPE_R || o->kind == OF_PIPE_W) pipe_end_closed(o->ino, o->kind == OF_PIPE_W);
     if (o->kind == OF_SOCKET) {
         net_close((int32_t)o->ino);
@@ -539,6 +633,7 @@ static int64_t do_read(process_t* p, ofile_t* o, uint64_t buf, uint64_t len, int
     default:
         return err(LX_EBADF);
     }
+    shared_to_file(p, o->ino);
     uint64_t pos = off < 0 ? o->off : (uint64_t)off;
     uint64_t done = 0;
     while (done < len) {
@@ -580,13 +675,20 @@ static int64_t do_write(process_t* p, ofile_t* o, uint64_t buf, uint64_t len, in
     }
     uint8_t tmp[512];
     uint64_t done = 0;
-    while (done < len) {
+    int64_t bad = 0;
+    shared_to_file(p, o->ino);
+    while (done < len && !bad) {
         uint64_t n = len - done < sizeof(tmp) ? len - done : sizeof(tmp);
-        if (!uaccess_read(p->address_space, buf + done, tmp, n)) return done ? (int64_t)done : err(LX_EFAULT);
+        if (!uaccess_read(p->address_space, buf + done, tmp, n)) {
+            bad = err(LX_EFAULT);
+            break;
+        }
         int64_t w = memfs_write(&g_fs, o->ino, pos + done, tmp, n);
-        if (w < 0) return done ? (int64_t)done : w;
-        done += (uint64_t)w;
+        if (w < 0) bad = w;
+        else done += (uint64_t)w;
     }
+    file_to_shared(p, o->ino, pos, done);
+    if (bad) return done ? (int64_t)done : bad;
     if (off < 0) o->off += done;
     return (int64_t)done;
 }
@@ -615,6 +717,153 @@ static int64_t sys_rwv(process_t* p, int64_t fd, uint64_t iov, uint64_t cnt, boo
     return total;
 }
 
+/* ---- /proc ---- */
+
+enum { PROC_NONE = 0, PROC_STATUS, PROC_COMM, PROC_MAPS, PROC_EXE };
+
+/* Is `path` one of /proc's files? Whose, in *t. */
+static uint32_t proc_kind(process_t* p, const char* path, process_t** t) {
+    static const char* const names[] = { "status", "comm", "maps", "exe" };
+    const char* s = path;
+    for (const char* k = "/proc/"; *k; k++, s++) if (*s != *k) return PROC_NONE;
+    if (*s >= '1' && *s <= '9') {
+        uint64_t pid = 0;
+        while (*s >= '0' && *s <= '9' && pid < (1u << 30)) pid = pid * 10 + (uint64_t)(*s++ - '0');
+        *t = proc_by_pid((uint32_t)pid);
+    } else {
+        for (const char* k = "self"; *k; k++, s++) if (*s != *k) return PROC_NONE;
+        *t = proc_by_pid(p->tgid);
+        if (!*t) *t = p;
+    }
+    if (!*t || *s++ != '/') return PROC_NONE;
+    for (uint32_t i = 0; i < 4; i++) if (str_eq(s, names[i])) return PROC_STATUS + i;
+    return PROC_NONE;
+}
+
+static bool exe_exists(const process_t* t) {
+    uint32_t ino;
+    return t->exe_path[0] != '/' || memfs_lookup(&g_fs, MEMFS_ROOT, t->exe_path, true, &ino) == 0;
+}
+
+/* What the exe link says. A program embedded in the kernel is at the root, as
+ * gdb sees it. Returns the length. */
+static uint32_t exe_target(const process_t* t, char* out) {
+    uint32_t n = 0;
+    if (t->exe_path[0] != '/') out[n++] = '/';
+    for (uint32_t i = 0; i < sizeof(t->exe_path) && t->exe_path[i]; i++) out[n++] = t->exe_path[i];
+    if (!exe_exists(t)) for (const char* s = " (deleted)"; *s; s++) out[n++] = *s;
+    out[n] = 0;
+    return n;
+}
+
+/* A path that is an exe link becomes the program's. */
+static void follow_exe(process_t* p, char* path) {
+    process_t* t;
+    if (proc_kind(p, path, &t) == PROC_EXE) exe_target(t, path);
+}
+
+static char     g_text[32768];
+static uint32_t g_text_len;
+
+static void text(const char* s) { while (*s && g_text_len < sizeof(g_text)) g_text[g_text_len++] = *s++; }
+static void text_num(uint64_t v, uint32_t base, int width) {
+    char b[24];
+    int n = 0;
+    do { b[n++] = "0123456789abcdef"[v % base]; v /= base; } while (v);
+    while (n < width) b[n++] = '0';
+    while (n && g_text_len < sizeof(g_text)) g_text[g_text_len++] = b[--n];
+}
+static void text_field(const char* name, uint64_t v) { text(name); text(":\t"); text_num(v, 10, 1); text("\n"); }
+
+static void proc_text(process_t* reader, process_t* t, uint32_t kind) {
+    g_text_len = 0;
+    if (kind == PROC_COMM) {
+        text(t->name);
+        text("\n");
+    } else if (kind == PROC_STATUS) {
+        text("Name:\t"); text(t->name);
+        text("\nUmask:\t"); text_num(fdt(t) ? fdt(t)->umask : 022, 8, 4);
+        text("\nState:\t");
+        text(t->state == PROCESS_STATE_ZOMBIE ? "Z (zombie)\n" :
+             t == reader || t->state != PROCESS_STATE_BLOCKED ? "R (running)\n" : "S (sleeping)\n");
+        text_field("Tgid", t->tgid);
+        text_field("Ngid", 0);
+        text_field("Pid", (uint64_t)t->pid);
+        text_field("PPid", (uint64_t)t->ppid);
+        text_field("TracerPid", proc_arch(t)->traced ? (uint64_t)t->ppid : 0);
+        text("Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t64\nGroups:\t0 \n");
+        uint64_t size = 0;
+        for (vm_region_t* r = t->address_space ? t->address_space->regions : 0; r; r = r->next) {
+            size += r->end_addr - r->start_addr;
+        }
+        text("VmSize:\t"); text_num(size >> 10, 10, 1); text(" kB\n");
+        text_field("Threads", proc_group_size(t->tgid));
+        text("NoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed:\t1\nCpus_allowed_list:\t0\n");
+    } else {
+        for (vm_region_t* r = t->address_space ? t->address_space->regions : 0; r; r = r->next) {
+            text_num(r->start_addr, 16, 8); text("-"); text_num(r->end_addr, 16, 8);
+            text(r->flags & VMM_FLAG_READ ? " r" : " -");
+            text(r->flags & VMM_FLAG_WRITE ? "w" : "-");
+            text(r->flags & VMM_FLAG_EXEC ? "x" : "-");
+            text(files_shared_region(r) ? "s" : "p");
+            text(" 00000000 00:00 0 ");
+            if (r->type == VMM_REGION_HEAP) text("                 [heap]");
+            if (r->type == VMM_REGION_STACK) text("                 [stack]");
+            text("\n");
+        }
+    }
+}
+
+/* Open one: an unnamed file holding its text now. */
+static int64_t open_text(process_t* p, process_t* t, uint32_t kind, uint64_t flags) {
+    if (flags & O_ACCMODE) return err(LX_EACCES);
+    proc_text(p, t, kind);
+    uint32_t ino;
+    int r = memfs_create_unnamed(&g_fs, 0444, &ino);
+    if (r < 0) return mfs_err(r);
+    int64_t w = memfs_write(&g_fs, ino, 0, g_text, g_text_len);
+    int32_t of = w < 0 ? -1 : of_alloc(OF_FILE, ino, 0);
+    if (of < 0) {
+        memfs_open_ref(&g_fs, ino, 0);              /* nothing has it open: freed */
+        return w < 0 ? w : err(LX_ENOMEM);
+    }
+    int64_t fd = fd_install(p, of, 0, (flags & O_CLOEXEC) != 0);
+    if (fd < 0) of_put(of);
+    return fd;
+}
+
+static void proc_stat(uint32_t kind, uint64_t out[18]) {
+    memset(out, 0, 18 * sizeof(uint64_t));
+    out[0] = 4;
+    out[1] = 2000 + kind;
+    out[2] = 1;
+    out[3] = kind == PROC_EXE ? S_IFLNK | 0777 : S_IFREG | 0444;
+    out[7] = 1024;
+}
+
+/* ---- memfd_create ---- */
+
+#define MFD_CLOEXEC 0x01
+#define MFD_KNOWN   0x1B                            /* CLOEXEC, ALLOW_SEALING, NOEXEC_SEAL, EXEC */
+
+static int64_t sys_memfd_create(process_t* p, uint64_t uname, uint64_t flags) {
+    char name[250];
+    int64_t rc = get_path(p, uname, name, sizeof(name));
+    if (rc < 0 && rc != err(LX_ENOENT)) return rc == err(E_ENAMETOOLONG) ? err(LX_EINVAL) : rc;   /* "" is fine */
+    if (flags & ~(uint64_t)MFD_KNOWN) return err(LX_EINVAL);
+    uint32_t ino;
+    int r = memfs_create_unnamed(&g_fs, 0777, &ino);
+    if (r < 0) return mfs_err(r);
+    int32_t of = of_alloc(OF_FILE, ino, O_RDWR);
+    if (of < 0) {
+        memfs_open_ref(&g_fs, ino, 0);
+        return err(LX_ENOMEM);
+    }
+    int64_t fd = fd_install(p, of, 0, (flags & MFD_CLOEXEC) != 0);
+    if (fd < 0) of_put(of);
+    return fd;
+}
+
 /* ---- Opening ---- */
 
 static int64_t sys_openat(process_t* p, int64_t dirfd, uint64_t upath, uint64_t flags, uint64_t mode) {
@@ -625,6 +874,10 @@ static int64_t sys_openat(process_t* p, int64_t dirfd, uint64_t upath, uint64_t 
     uint32_t acc = (uint32_t)flags & O_ACCMODE;
     uint32_t keep = acc | ((uint32_t)flags & (O_APPEND | O_NONBLOCK));
     if ((flags & O_TMPFILE) == O_TMPFILE) return err(E_EOPNOTSUPP);
+    process_t* t;
+    uint32_t pk = proc_kind(p, path, &t);
+    if (pk == PROC_EXE) exe_target(t, path);
+    else if (pk) return open_text(p, t, pk, flags);
     uint32_t dk = dev_kind(path);
     if (dk) {
         int32_t of = of_alloc(dk, 0, keep);
@@ -743,8 +996,16 @@ static int64_t sys_fstatat(process_t* p, int64_t dirfd, uint64_t upath, uint64_t
         }
     } else {
         if (rc < 0) return rc;
+        process_t* t;
+        uint32_t pk = proc_kind(p, path, &t);
+        if (pk == PROC_EXE && !(flags & AT_SYMLINK_NOFOLLOW)) {
+            exe_target(t, path);
+            pk = PROC_NONE;
+        }
         uint32_t dk = dev_kind(path);
-        if (dk) {
+        if (pk) {
+            proc_stat(pk, st);
+        } else if (dk) {
             dev_stat(dk, st);
         } else {
             uint32_t dir, ino;
@@ -781,8 +1042,16 @@ static int64_t sys_statx(process_t* p, int64_t dirfd, uint64_t upath, uint64_t f
         if (!o) return err(LX_EBADF);
         if ((rc = stat_ofile(o, st)) < 0) return rc;
     } else {
+        process_t* t;
+        uint32_t pk = proc_kind(p, path, &t);
+        if (pk == PROC_EXE && !(flags & AT_SYMLINK_NOFOLLOW)) {
+            exe_target(t, path);
+            pk = PROC_NONE;
+        }
         uint32_t dk = dev_kind(path);
-        if (dk) {
+        if (pk) {
+            proc_stat(pk, st);
+        } else if (dk) {
             dev_stat(dk, st);
         } else {
             uint32_t dir, ino;
@@ -1008,10 +1277,16 @@ static int64_t sys_readlinkat(process_t* p, int64_t dirfd, uint64_t upath, uint6
     uint32_t dir, ino;
     int64_t rc = get_path(p, upath, path, sizeof(path));
     if (rc < 0) return rc;
+    char out[MEMFS_PATH_MAX];
+    process_t* t;
+    if (proc_kind(p, path, &t) == PROC_EXE) {
+        uint64_t n = exe_target(t, out);
+        if (n > size) n = size;
+        return uaccess_write(p->address_space, buf, out, n) ? (int64_t)n : err(LX_EFAULT);
+    }
     if ((rc = base_dir(p, dirfd, path, &dir)) < 0) return rc;
     int r = memfs_lookup(&g_fs, dir, path, false, &ino);
     if (r < 0) return mfs_err(r);
-    char out[MEMFS_PATH_MAX];
     r = memfs_readlink(&g_fs, ino, out, (uint32_t)(size < sizeof(out) ? size : sizeof(out)));
     if (r < 0) return mfs_err(r);
     return uaccess_write(p->address_space, buf, out, (uint64_t)r) ? r : err(LX_EFAULT);
@@ -1022,7 +1297,10 @@ static int64_t sys_faccessat(process_t* p, int64_t dirfd, uint64_t upath, uint64
     uint32_t dir, ino;
     int64_t rc = get_path(p, upath, path, sizeof(path));
     if (rc < 0) return rc;
-    if (dev_kind(path)) return 0;
+    process_t* t;
+    uint32_t pk = proc_kind(p, path, &t);
+    if (dev_kind(path) || (pk && pk != PROC_EXE)) return 0;
+    follow_exe(p, path);
     if ((rc = base_dir(p, dirfd, path, &dir)) < 0) return rc;
     /* Everyone is root: existence is the only check. */
     return mfs_err(memfs_lookup(&g_fs, dir, path, !(flags & AT_SYMLINK_NOFOLLOW), &ino));
@@ -1042,6 +1320,7 @@ static int64_t sys_ftruncate(process_t* p, int64_t fd, int64_t len) {
     ofile_t* o = of_get(p, fd);
     if (!o) return err(LX_EBADF);
     if (o->kind != OF_FILE || (o->flags & O_ACCMODE) == 0 || len < 0) return err(LX_EINVAL);
+    shared_to_file(p, o->ino);
     return mfs_err(memfs_truncate(&g_fs, o->ino, (uint64_t)len));
 }
 
@@ -1103,10 +1382,20 @@ static int64_t sys_mmap_file(process_t* p, uint64_t addr, uint64_t len, uint64_t
     }
     if (o->kind != OF_FILE) return err(19 /* ENODEV */);
     if (off & 0xFFF) return err(LX_EINVAL);
-    /* MAP_SHARED of a file only works read-only: then it reads like a
-     * private copy. Writable shared mappings are not offered. */
-    if ((flags & 0x03) == 0x01 && (prot & LX_PROT_WRITE)) return err(19 /* ENODEV */);
+    /* MAP_SHARED of a file works read-only, where it reads like a private
+     * copy, and writable for a file with no name, mapped so once at a time
+     * (include/core/files.h). */
+    bool shared = (flags & 0x03) == 0x01 && (prot & LX_PROT_WRITE);
     if ((o->flags & O_ACCMODE) == O_WRONLY) return err(LX_EACCES);
+    if (shared) {
+        memfs_stat_t s;
+        if (memfs_stat(&g_fs, o->ino, &s) < 0 || s.nlink || o->ino > SHARED_INO_MAX ||
+            shared_find(p, o->ino)) {
+            return err(19 /* ENODEV */);
+        }
+        if ((o->flags & O_ACCMODE) != O_RDWR) return err(LX_EACCES);
+    }
+    shared_to_file(p, o->ino);
     /* A private copy of the file's pages, made now: map writable, fill, then
      * set the protection asked for. */
     uint64_t f = (flags & ~0x03ULL) | 0x02 | MAP_ANONYMOUS;
@@ -1115,13 +1404,15 @@ static int64_t sys_mmap_file(process_t* p, uint64_t addr, uint64_t len, uint64_t
     memfs_stat_t st;
     memfs_stat(&g_fs, o->ino, &st);
     uint8_t tmp[512];
-    for (uint64_t done = 0; off + done < st.size && done < len; ) {
+    len = PAGE_ALIGN(len);
+    for (uint64_t done = 0; off + done < PAGE_ALIGN(st.size) && done < len; ) {
         uint64_t n = len - done < sizeof(tmp) ? len - done : sizeof(tmp);
-        int64_t got = memfs_read(&g_fs, o->ino, off + done, tmp, n);
+        int64_t got = memfs_map_read(&g_fs, o->ino, off + done, tmp, n);
         if (got <= 0) break;
         if (!uaccess_write(p->address_space, (uint64_t)at + done, tmp, (uint64_t)got)) break;
         done += (uint64_t)got;
     }
+    if (shared) shared_attach(vmm_find_region(p->address_space, (uint64_t)at), o->ino, off);
     if (!(prot & LX_PROT_WRITE) || !(prot & LX_PROT_READ)) vm_mprotect(p, (uint64_t)at, len, prot);
     return at;
 }
@@ -1638,6 +1929,12 @@ static int64_t dispatch(process_t* p, uint64_t nr, bool* handled) {
         }
         r = sys_mmap_file(p, a0, a1, a2, a3, (int64_t)a4, a5);
         break;
+    case 26:                                                                     /* msync */
+        if (a0 & 0xFFF) { r = err(LX_EINVAL); break; }
+        files_shared_sync(p->address_space, a0, a0 + a1);
+        r = 0;
+        break;
+    case 319: r = sys_memfd_create(p, a0, a1); break;
     case 16:  r = ioctl(p, (int64_t)a0, a1, a2); break;
     case 17:  r = (int64_t)a3 < 0 ? err(LX_EINVAL) : sys_rw(p, (int64_t)a0, a1, a2, (int64_t)a3, false);
               break;                                                             /* pread64 */

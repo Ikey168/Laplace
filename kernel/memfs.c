@@ -291,6 +291,20 @@ int64_t memfs_read(memfs_t* fs, uint32_t ino, uint64_t off, void* buf, uint64_t 
     return (int64_t)len;
 }
 
+/* What a mapping stored past the end of the file (memfs_map_write) must not
+ * appear in it when it grows. */
+static void zero_tail(memfs_t* fs, memfs_inode_t* n) {
+    uint64_t idx = n->size / PAGE, in = n->size % PAGE;
+    if (n->seeded || !in || idx >= n->npages || !n->pages[idx]) return;
+    uint8_t* p = (uint8_t*)fs->env.page_ptr(n->pages[idx] & ~(PAGE - 1));
+    for (uint64_t i = in; i < PAGE; i++) {
+        if (!p[i]) continue;
+        zero(p + in, PAGE - in);
+        n->pages[idx] &= ~MEMFS_PAGE_KNOWN;
+        return;
+    }
+}
+
 int64_t memfs_write(memfs_t* fs, uint32_t ino, uint64_t off, const void* buf, uint64_t len) {
     memfs_inode_t* n = node(fs, ino);
     if (!n) return -MEMFS_EBADF;
@@ -301,6 +315,7 @@ int64_t memfs_write(memfs_t* fs, uint32_t ino, uint64_t off, const void* buf, ui
     int rc = unseed(fs, n);
     if (rc < 0) return rc;
     if (!ensure_pages(n, (off + len + PAGE - 1) / PAGE)) return -MEMFS_ENOMEM;
+    if (off + len > n->size) zero_tail(fs, n);
     const uint8_t* in = (const uint8_t*)buf;
     uint64_t done = 0;
     while (done < len) {
@@ -322,6 +337,30 @@ int64_t memfs_write(memfs_t* fs, uint32_t ino, uint64_t off, const void* buf, ui
     return (int64_t)done;
 }
 
+int64_t memfs_map_read(memfs_t* fs, uint32_t ino, uint64_t off, void* buf, uint64_t len) {
+    memfs_inode_t* n = node(fs, ino);
+    if (!n || n->seeded) return memfs_read(fs, ino, off, buf, len);
+    uint64_t size = n->size;
+    n->size = (size + PAGE - 1) & ~(uint64_t)(PAGE - 1);
+    int64_t r = memfs_read(fs, ino, off, buf, len);
+    n->size = size;
+    return r;
+}
+
+int64_t memfs_map_write(memfs_t* fs, uint32_t ino, uint64_t off, const void* buf, uint64_t len) {
+    memfs_inode_t* n = node(fs, ino);
+    if (!n) return -MEMFS_EBADF;
+    uint64_t size = n->size, end = (size + PAGE - 1) & ~(uint64_t)(PAGE - 1);
+    if (off >= end) return 0;
+    if (len > end - off) len = end - off;
+    int rc = unseed(fs, n);
+    if (rc < 0) return rc;
+    n->size = end;                              /* so the tail is kept, and the file does not grow */
+    int64_t w = memfs_write(fs, ino, off, buf, len);
+    n->size = size;
+    return w;
+}
+
 int memfs_truncate(memfs_t* fs, uint32_t ino, uint64_t size) {
     memfs_inode_t* n = node(fs, ino);
     if (!n) return -MEMFS_EBADF;
@@ -341,6 +380,8 @@ int memfs_truncate(memfs_t* fs, uint32_t ino, uint64_t size) {
             zero(p + size % PAGE, PAGE - size % PAGE);
             n->pages[keep - 1] &= ~MEMFS_PAGE_KNOWN;
         }
+    } else {
+        zero_tail(fs, n);
     }
     n->size = size;
     n->mtime_ns = n->ctime_ns = now(fs);
@@ -431,6 +472,13 @@ int memfs_create(memfs_t* fs, uint32_t cwd, const char* path, uint16_t type, uin
         return rc;
     }
     if (ino) *ino = n;
+    return 0;
+}
+
+int memfs_create_unnamed(memfs_t* fs, uint16_t mode, uint32_t* ino) {
+    uint32_t n = alloc_inode(fs, MEMFS_REG, mode);
+    if (!n) return -MEMFS_ENOMEM;
+    *ino = n;                                  /* nlink 0: freed with its last open reference */
     return 0;
 }
 

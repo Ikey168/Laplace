@@ -34,5 +34,7 @@ USER_IMAGE musl_benchalloc
 USER_IMAGE musl_pipeline
 USER_IMAGE musl_httpd
 USER_IMAGE musl_netloop
+USER_IMAGE musl_wiped
+USER_IMAGE musl_antidebug
 
 section .note.GNU-stack noalloc noexec nowrite progbits

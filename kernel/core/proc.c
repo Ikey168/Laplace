@@ -45,6 +45,8 @@ extern const uint8_t user_image_musl_benchalloc[], user_image_musl_benchalloc_en
 extern const uint8_t user_image_musl_pipeline[], user_image_musl_pipeline_end[];
 extern const uint8_t user_image_musl_httpd[], user_image_musl_httpd_end[];
 extern const uint8_t user_image_musl_netloop[], user_image_musl_netloop_end[];
+extern const uint8_t user_image_musl_wiped[], user_image_musl_wiped_end[];
+extern const uint8_t user_image_musl_antidebug[], user_image_musl_antidebug_end[];
 
 static const lp_image_t g_images[] = {
     { "heisenbug", user_image_heisenbug, user_image_heisenbug_end, false },
@@ -70,6 +72,8 @@ static const lp_image_t g_images[] = {
     { "musl_pipeline", user_image_musl_pipeline, user_image_musl_pipeline_end, true },
     { "musl_httpd", user_image_musl_httpd, user_image_musl_httpd_end, true },
     { "musl_netloop", user_image_musl_netloop, user_image_musl_netloop_end, true },
+    { "musl_wiped", user_image_musl_wiped, user_image_musl_wiped_end, true },
+    { "musl_antidebug", user_image_musl_antidebug, user_image_musl_antidebug_end, true },
 };
 
 const lp_image_t* proc_images(uint32_t* count) {
@@ -583,11 +587,13 @@ int proc_exec(process_t* p, const lp_image_t* image, uint32_t argc, const char* 
     /* New TLS and FPU state; the break load_elf set stays. */
     lp_arch_t* a = proc_arch(p);
     uint64_t brk_start = a->brk_start, brk_cur = a->brk_cur;
+    uint32_t traced = a->traced;
     machine_fpu_forget(p);
     memset(a, 0, sizeof(*a));
     fpu_area_init(a->fpu);
     a->brk_start = brk_start;
     a->brk_cur = brk_cur;
+    a->traced = traced;
     vmm_destroy_address_space(old);
     const char* base = basename_of(image->name);
     memset(p->name, 0, sizeof(p->name));
