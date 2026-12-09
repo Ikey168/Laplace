@@ -28,6 +28,7 @@
 #include "gdbstub.h"
 #include "divergence.h"
 
+int strcmp(const char* a, const char* b);
 void* memcpy(void* dst, const void* src, size_t n);
 
 void* memset(void* dst, int c, size_t n);
@@ -178,14 +179,21 @@ static process_t* group_of(uint32_t pid) {
     return p;
 }
 
+static const vm_region_t* vdso_of(const process_t* p) {
+    vm_region_t* r = p->address_space ? p->address_space->regions : 0;
+    while (r && strcmp(r->name, "vdso") != 0) r = r->next;
+    return r;
+}
+
 static int op_auxv(void* c, uint32_t pid, uint8_t* out, uint32_t cap) {
     (void)c;
     process_t* p = group_of(pid);
     if (!p) return -1;
     const lp_arch_t* a = proc_arch(p);
+    const vm_region_t* vdso = vdso_of(p);
     const uint64_t v[][2] = {
         { 3, a->at_phdr }, { 4, 56 }, { 5, a->at_phnum }, { 6, PAGE_SIZE },
-        { 7, a->at_base }, { 9, a->at_entry }, { 0, 0 },
+        { 7, a->at_base }, { 9, a->at_entry }, { vdso ? 33 : 0, vdso ? vdso->start_addr : 0 }, { 0, 0 },
     };
     if (sizeof(v) > cap) return -1;
     memcpy(out, v, sizeof(v));
@@ -246,7 +254,10 @@ static int op_libraries(void* c, uint32_t pid, char* out, uint32_t cap) {
         uint32_t len = 0;
         while (len < sizeof(name) - 1 && rd(p, f[1] + len, &name[len], 1) && name[len]) len++;
         name[len] = 0;
-        if (k > 0 && name[0]) {                         /* the first is the program itself */
+        /* The first is the program itself, and the vDSO has no file: gdb finds
+         * it by the auxiliary vector. */
+        const vm_region_t* v = vdso_of(p);
+        if (k > 0 && name[0] && !(v && f[2] >= v->start_addr && f[2] < v->end_addr)) {
             n += (uint32_t)ksnprintf(out + n, cap - n, "<library name=\"");
             put_xml_str(out, cap, &n, name);
             n += (uint32_t)ksnprintf(out + n, cap - n, "\" lm=\"0x%lx\" l_addr=\"0x%lx\" l_ld=\"0x%lx\"/>",

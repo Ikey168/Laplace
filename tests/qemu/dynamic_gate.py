@@ -72,6 +72,7 @@ def gate_glibc():
         m = tg.Machine(seed, run)
         try:
             g = m.gdb("info sharedlibrary", "break write", "reverse-continue", "bt 1")
+            tg.check("linux-vdso" not in g and "Could not load" not in g, "glibc: gdb does not miss a file for the vDSO")
             for lib in ("libc.so.6", "libm.so.6", "libreadline.so.8"):
                 tg.check(re.search(r"Yes\s.*/lib/x86_64-linux-gnu/" + re.escape(lib), g) is not None,
                          f"glibc: gdb loads {lib}'s symbols from the target")

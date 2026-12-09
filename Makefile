@@ -93,7 +93,15 @@ user: $(USER_ELFS)
 $(BUILD)/laplace.elf: $(KERNEL_OBJS) kernel/core/laplace.ld
 	$(LD) $(KLDFLAGS) -o $@ $(KERNEL_OBJS)
 
-$(KBUILD)/kernel/core/user_images.o: kernel/core/user_images.asm $(USER_ELFS) $(LINUX_ELFS)
+# The vDSO every Linux program gets: one segment of at most two pages.
+$(UBUILD)/vdso.elf: user/vdso/vdso.c user/vdso/vdso.ld
+	@mkdir -p $(dir $@)
+	$(CC) -m64 $(ISA) -O2 -fPIC -ffreestanding -fno-builtin -fno-stack-protector -fcf-protection=none \
+	    -fasynchronous-unwind-tables -Wall -Wextra -Werror -nostdlib -shared -s \
+	    -Wl,-soname=linux-vdso.so.1 -Wl,--hash-style=both -Wl,-Bsymbolic -Wl,--eh-frame-hdr -Wl,--build-id=sha1 \
+	    -Wl,-z,noexecstack -Wl,-T,user/vdso/vdso.ld -o $@ $<
+
+$(KBUILD)/kernel/core/user_images.o: kernel/core/user_images.asm $(USER_ELFS) $(LINUX_ELFS) $(UBUILD)/vdso.elf
 	@mkdir -p $(dir $@)
 	$(NASM) -f elf64 -o $@ $<
 

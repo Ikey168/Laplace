@@ -34,6 +34,10 @@
 - Under TCG, `make run` and `tools/laplace-run` give the guest a CPU that does not
   say it is QEMU, and that has no `rdrand`, `rdseed`, or `rdpid`, which could not
   be replayed.
+- Programs have a vDSO, with Linux 6.1's functions. Its clocks are recorded system
+  calls.
+- The kernel warns at boot when programs can see by `cpuid` that the machine is
+  virtual.
 - `memfd_create` and `msync`: UPX-packed programs run.
 - Fixed: a replay could miss a preemption point under TCG after an instruction
   that leaves flags undefined (`bt`, shifts), as QEMU computes them differently

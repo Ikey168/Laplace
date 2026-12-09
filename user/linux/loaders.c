@@ -5,6 +5,7 @@
 
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <setjmp.h>
@@ -14,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <sys/ptrace.h>
@@ -23,6 +25,7 @@
 #include <sys/user.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define FUTEX_WAIT 0
@@ -439,6 +442,49 @@ static void addresses(void) {
     check("addresses: the kernel says it randomizes them", slurp("/proc/sys/kernel/randomize_va_space", b, sizeof(b)) == 2 && b[0] == '2');
 }
 
+/* ---- The vDSO ---- */
+
+static void* vdso_symbol(const char* base, const char* want) {
+    const Elf64_Ehdr* eh = (const Elf64_Ehdr*)base;
+    const Elf64_Phdr* ph = (const Elf64_Phdr*)(base + eh->e_phoff);
+    const Elf64_Dyn* dyn = 0;
+    for (int i = 0; i < eh->e_phnum; i++) if (ph[i].p_type == PT_DYNAMIC) dyn = (const Elf64_Dyn*)(base + ph[i].p_offset);
+    const char* str = 0;
+    const Elf64_Sym* sym = 0;
+    for (; dyn && dyn->d_tag; dyn++) {
+        if (dyn->d_tag == DT_STRTAB) str = base + dyn->d_un.d_ptr;
+        if (dyn->d_tag == DT_SYMTAB) sym = (const Elf64_Sym*)(base + dyn->d_un.d_ptr);
+    }
+    for (int i = 1; str && sym && i < 32 && (const char*)&sym[i] < str; i++) {
+        if (!strcmp(str + sym[i].st_name, want)) return (void*)(uintptr_t)(base + sym[i].st_value);
+    }
+    return 0;
+}
+
+static void vdso(void) {
+    const char* base = (const char*)getauxval(AT_SYSINFO_EHDR);
+    char line[512];
+    int mapped = 0;
+    FILE* f = fopen("/proc/self/maps", "r");
+    while (f && fgets(line, sizeof(line), f)) {
+        unsigned long lo, hi;
+        char prot[8];
+        if (strstr(line, "[vdso]") && sscanf(line, "%lx-%lx %7s", &lo, &hi, prot) == 3) mapped = lo == (unsigned long)base && !strcmp(prot, "r-xp");
+    }
+    if (f) fclose(f);
+    check("vdso: there is one, where the auxiliary vector and maps say", base && mapped && !memcmp(base, "\177ELF", 4));
+    if (!base) return;
+    int (*now)(int, struct timespec*) = (int (*)(int, struct timespec*))vdso_symbol(base, "__vdso_clock_gettime");
+    long (*cpu)(unsigned*, unsigned*, void*) = (long (*)(unsigned*, unsigned*, void*))vdso_symbol(base, "__vdso_getcpu");
+    struct timespec a, b, c;
+    unsigned n = 99999;
+    int ok = now && syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &a) == 0 && now(CLOCK_MONOTONIC, &b) == 0 &&
+             syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &c) == 0;
+#define NS(t) ((t).tv_sec * 1000000000LL + (t).tv_nsec)
+    check("vdso: its clock is the system call's", ok && NS(a) <= NS(b) && NS(b) <= NS(c));
+    check("vdso: it knows the CPU", cpu && cpu(&n, 0, 0) == 0 && n < 8192);
+}
+
 /* ---- The machine ---- */
 
 static void machine(void) {
@@ -497,6 +543,7 @@ int main(int argc, char** argv) {
     tracing();
     traps();
     addresses();
+    vdso();
     machine();
     printf("loaders: done\n");
     return 0;

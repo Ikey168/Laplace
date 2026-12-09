@@ -232,7 +232,7 @@ Everything in this table runs in the booted kernel and is exercised in CI
 | Inputs (clock reads, entropy, and later console and network) are one journaled record with payloads of any size: 10 MiB read in one epoch replays byte-exact; a replay whose input call differs from the recording stops at that step and is reported | `tests/qemu/input_gate.sh` |
 | Processes: 50 children fork (copy-on-write), exec, exit, and are reaped with their statuses; kill ends a child; rewinding between a fork and its exec shows both processes in gdb and MCP | `tests/qemu/proc_gate.sh` |
 | Programs that look for a debugger see what they see on Linux without one, under TCG and KVM: timing `rdtsc`, `cpuid`, and system calls, from the first reading on, `ptrace` on themselves, `TracerPid`, `cpuid`'s hypervisor and CPU names; a UPX-packed program unpacks itself through a memfd, replays byte-exact, and its wiped config is traced to the unpacked code that decrypted it | `tests/qemu/antidebug_gate.py` |
-| Loaders and protectors: a program runs copies of itself from a file it wrote, deleted while it runs, and from a memfd; processes share memory and futexes; one traces another (`int3` nanomites, single steps, changed system calls, attaching); trap flag and `int1` tricks; addresses that change from run to run; 35 checks that also hold on Linux, replayed byte-exact; MCP's watch_last_write in one process lands on another's store | `tests/qemu/loaders_gate.py` |
+| Loaders and protectors: a program runs copies of itself from a file it wrote, deleted while it runs, and from a memfd; processes share memory and futexes; one traces another (`int3` nanomites, single steps, changed system calls, attaching); trap flag and `int1` tricks; addresses that change from run to run; a vDSO; 38 checks that also hold on Linux, replayed byte-exact; MCP's watch_last_write in one process lands on another's store | `tests/qemu/loaders_gate.py` |
 | Go: a program with goroutines, a loopback connection, a child process, and a config it wipes records and replays byte-exact, plain and UPX-packed, and the config is traced back to RC4's store | `tests/qemu/go_gate.py` |
 | Threads: unmodified musl pthreads (mutexes, condition variables, join) record and replay byte-exact; two threads racing on a counter lose updates while recording, replay the same losses, and MCP's watch_last_write traces the overwritten update to the other thread's store | `tests/qemu/threads_gate.sh` |
 | Networking: an HTTP server (epoll, accept4) on the machine's e1000 answers requests from the host through QEMU's port forward while recording (one at a time, four at once, 64 KiB over many segments); the received frames are journaled, and the recording replays byte-exact with the link down; a loopback TCP/UDP client and server pair replays byte-exact | `tests/qemu/net_gate.py` |
@@ -272,11 +272,10 @@ Limits, stated plainly:
   `ptrace`, or in `/proc`, and `uname` and `cpuid` name no hypervisor. It can
   still notice. Under TCG `cpuid` runs natively and says what QEMU's `-cpu` says:
   `make run`, `tools/laplace-run`, and `tools/qemu-tcg-max` make that an ordinary
-  AMD CPU, a plain `qemu-system-x86_64` does not. The time of short code with no loop is a model, so code that
+  AMD CPU; a plain `qemu-system-x86_64` does not, and the kernel warns at boot. The time of short code with no loop is a model, so code that
   measures caches sees every load hit. Time is hidden only from a program that
   reads the counter itself, and one that waits by reading it 65536 times in a
   row then sees it jump by milliseconds every 4096 reads, as if preempted.
-  There is no vDSO.
 - `ptrace` has no debug registers (they read as 0), `PTRACE_LISTEN`, or
   `PTRACE_SYSEMU`. `SIGSTOP` stops only a traced process. `/proc` and `/sys` have
   what programs commonly read, not everything (`kernel/core/procfs.c`).
@@ -312,7 +311,7 @@ Limits, stated plainly:
   `get`/`setsockopt`, `getsockname`/`getpeername`, and `epoll`. Programs
   load at random addresses, as on Linux, which are part of the recording;
   `noaslr` on the kernel's command line loads them at the same ones every time.
-  There is no vDSO, so libc reads the clocks through journaled system calls.
+  They get a vDSO like Linux's, whose clocks are journaled system calls.
 - Recorded history is read-only from the debuggers.
 - Platforms: QEMU TCG and KVM are tested. No real machine has been booted
   yet; the console and debug channels need COM ports, and the only disks are
