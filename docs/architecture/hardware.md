@@ -74,9 +74,12 @@ compiled for. Ubuntu 26.04 on GitHub's runners is built for x86-64-v3 (BMI2,
 AVX2, FMA): its musl `libc.a` alone has a few hundred such instructions,
 and under `qemu64` they raise #UD. So:
 
-- under TCG, CI runs QEMU through `tools/qemu-tcg-max` (QEMU's `max` CPU,
-  which emulates them on any host), and `tools/laplace-run` uses `-cpu max`
-  unless `--cpu` names another model;
+- under TCG, CI and `make run` run QEMU through `tools/qemu-tcg-max` (QEMU's
+  `max` CPU, which emulates them on any host), and `tools/laplace-run` uses the
+  same unless `--cpu` names another model. User `cpuid` cannot be trapped there,
+  so it is given an AMD EPYC's name and no hypervisor bit. The kernel does not
+  go by the name either: what it must do differently under TCG (how to step over
+  a breakpoint, `int1`) it finds out by trying at boot;
 - under KVM the guest has the host's CPU (`-cpu host`);
 - on bare metal, a build made on such a distribution needs a CPU with
   x86-64-v3 (Intel Haswell, AMD Excavator, or later). A build made on a

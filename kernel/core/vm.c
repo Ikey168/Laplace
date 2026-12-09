@@ -141,11 +141,12 @@ static bool range_free(vm_space_t* s, uint64_t lo, uint64_t hi) {
     return true;
 }
 
-/* The highest free range of `len` bytes below LP_MMAP_TOP. */
-static uint64_t find_gap(vm_space_t* s, uint64_t len) {
+/* The highest free range of `len` bytes in p's mmap area. */
+static uint64_t find_gap(const process_t* p, uint64_t len) {
+    vm_space_t* s = p->address_space;
     vm_region_t* last = s->regions;
     while (last && last->next) last = last->next;
-    uint64_t hi = LP_MMAP_TOP;
+    uint64_t hi = proc_arch(p)->mmap_top ? proc_arch(p)->mmap_top : LP_MMAP_TOP;
     for (vm_region_t* r = last; r; r = r->prev) {
         if (r->start_addr >= hi) continue;
         if (r->end_addr <= hi && hi - r->end_addr >= len) return hi - len;
@@ -214,7 +215,7 @@ int64_t vm_mmap(process_t* p, uint64_t addr, uint64_t len, uint64_t prot, uint64
         if (addr >= LP_USER_BASE && addr + len <= LP_USER_END && range_free(s, addr, addr + len)) {
             at = addr;
         } else {
-            at = find_gap(s, len);
+            at = find_gap(p, len);
             if (!at) return err(LX_ENOMEM);
         }
     }
@@ -296,7 +297,7 @@ int64_t vm_mremap(process_t* p, uint64_t old, uint64_t old_len, uint64_t new_len
         return (int64_t)old;
     }
     if (!(flags & MREMAP_MAYMOVE)) return err(LX_ENOMEM);
-    uint64_t at = find_gap(s, new_len);
+    uint64_t at = find_gap(p, new_len);
     if (!at) return err(LX_ENOMEM);
     if (!split_at(s, old) || !split_at(s, old + old_len)) return err(LX_ENOMEM);
     r = vmm_find_region(s, old);

@@ -24,7 +24,7 @@ enum {
     F_STATUS, F_COMM, F_MAPS, F_CMDLINE, F_ENVIRON, F_STAT, F_STATM, F_PIDMOUNTS, F_MOUNTINFO, F_CGROUP, F_LIMITS,
     F_WCHAN, F_OOM, F_LOGINUID,
     /* the machine's */
-    F_CPUINFO, F_MEMINFO, F_VERSION, F_UPTIME, F_LOADAVG, F_MSTAT, F_FILESYSTEMS, F_BOOTID, F_UUID, F_CONST,
+    F_CPUINFO, F_MEMINFO, F_VERSION, F_UPTIME, F_LOADAVG, F_MSTAT, F_FILESYSTEMS, F_BOOTID, F_UUID, F_RANDOMIZE, F_CONST,
     M_MEM,
 };
 
@@ -62,6 +62,7 @@ static const entry_t g_paths[] = {
     { "/proc/sys/kernel/pid_max", F_CONST, "4194304\n" },
     { "/proc/sys/kernel/random/boot_id", F_BOOTID, 0 },
     { "/proc/sys/kernel/random/uuid", F_UUID, 0 },
+    { "/proc/sys/kernel/randomize_va_space", F_RANDOMIZE, 0 },
     { "/proc/sys/kernel/threads-max", F_CONST, "15000\n" },
     { "/proc/sys/kernel/version", F_CONST, 0 },
     { "/proc/sys/kernel/yama/ptrace_scope", F_CONST, "0\n" },
@@ -490,6 +491,7 @@ const char* procfs_text(process_t* reader, const pf_node_t* n, uint32_t* len) {
         uuid(mix(ns), mix(ns ^ clock_base()->wall0_ns));
         break;
     }
+    case F_RANDOMIZE: text(proc_aslr() ? "2\n" : "0\n"); break;
     case F_CONST: {
         const entry_t* e = &g_paths[n->fd];
         if (e->text) {

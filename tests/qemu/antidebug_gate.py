@@ -40,16 +40,24 @@ def boot(append, accel, initrd=None):
     return text.decode(errors="replace").replace("\r", "")
 
 
+def tcg_cpu():
+    """The CPU the tools give a TCG guest."""
+    found = {re.search(r'(?m)^cpu="(.*)"$', open(os.path.join(ROOT, "tools", t)).read()).group(1)
+             for t in ("qemu-tcg-max", "laplace-run")}
+    check(len(found) == 1, "tools/qemu-tcg-max and tools/laplace-run name the same CPU")
+    return found.pop()
+
+
 def gate_probe(name, accel):
     out = boot("run=musl_antidebug interval=20 keyframes=64", accel)
-    tg.show(name, out, r"^(rdtsc|cpuid|called|loop|getppid|late|work|clock|wait|ptrace|proc|memfd):|selftest: (verify rc|first divergence)")
+    tg.show(name, out, r"^(rdtsc|cpuid|called|loop|getppid|late|work|identity|clock|wait|ptrace|proc|memfd):|selftest: (verify rc|first divergence)")
     for what, most in (("rdtsc", 200), ("cpuid", 400), ("called", 200), ("loop", 200), ("getppid", 2000), ("late", 200)):
         m = re.search(what + r": first (\d+), min (\d+), median (\d+), p99 (\d+), .*; (\d+) of 1000 over 1000", out)
         v = [int(x) for x in m.groups()] if m else [0] * 5
         first = v[0] < most or what == "getppid"      # the first call of a function is slow on Linux too
         check(m is not None and v[1] > 0 and first and v[2] < most and v[3] < 2 * most and (v[4] < 10 or what == "getppid"),
               f"{name}: timing {what} shows no recorder (first {v[0]}, median {v[2]}, p99 {v[3]}; {v[4]} slow)")
-    for what, n in (("work", 1), ("clock", 1), ("wait", 1), ("ptrace", 6), ("proc", 4), ("memfd", 4)):
+    for what, n in (("identity", 2), ("work", 1), ("clock", 1), ("wait", 1), ("ptrace", 6), ("proc", 4), ("memfd", 4)):
         lines = "\n".join(re.findall(rf"(?m)^{what}: .*$", out))
         check(len(re.findall(r"\byes\b", lines)) == n and "NO" not in lines, f"{name}: {what} as on Linux")
     check(re.search(r"selftest: verify rc=0: [0-9]+ epochs replayed, 0 diverged", out) is not None,
@@ -96,7 +104,7 @@ def gate_upx():
 
 
 def main():
-    gate_probe("tcg", [])
+    gate_probe("tcg", ["-cpu", tcg_cpu()])
     if os.access("/dev/kvm", os.R_OK | os.W_OK):
         gate_probe("kvm", ["-enable-kvm", "-cpu", "host"])
     else:

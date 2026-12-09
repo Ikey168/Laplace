@@ -376,19 +376,21 @@ static uint64_t push_str(ustack_t* u, const char* str) {
  * keyframe. `base` is the program's load bias (a PIE). */
 #define MAX_ARGS 64
 static bool linux_initial_stack(process_t* p, const elf64_ehdr_t* eh, uint64_t phdr_va,
-                                uint64_t base, uint64_t interp_base, uint64_t top, const proc_args_t* a) {
+                                uint64_t base, uint64_t interp_base, uint64_t top, uint64_t sp_gap, const proc_args_t* a) {
     ustack_t u = { p->address_space, top, true };
     uint32_t argc = a->argc < MAX_ARGS ? a->argc : MAX_ARGS;
     uint32_t envc = a->envc < MAX_ARGS ? a->envc : MAX_ARGS;
     uint64_t argp[MAX_ARGS], envq[MAX_ARGS];
     /* The strings lie in order, arguments then environment: /proc/PID/cmdline
      * and environ read them there. */
+    push_u64(&u, 0);                                /* as Linux ends it */
     uint64_t exec_ptr = push_str(&u, a->file);
     uint64_t env_end = u.sp;
     for (uint32_t i = envc; i-- > 0;) envq[i] = push_str(&u, a->envp[i]);
     uint64_t arg_end = u.sp;
     for (uint32_t i = argc; i-- > 0;) argp[i] = push_str(&u, a->argv[i]);
     uint64_t arg_start = u.sp;
+    u.sp -= sp_gap;
     uint64_t plat_ptr = push_str(&u, "x86_64");
     uint8_t rnd[16];
     kentropy_fill(rnd, sizeof(rnd));
@@ -431,9 +433,35 @@ static bool linux_initial_stack(process_t* p, const elf64_ehdr_t* eh, uint64_t p
 
 #define PT_INTERP    3
 #define ET_DYN       3
-#define PIE_BASE     0x555555554000ULL   /* where Linux puts a PIE (no ASLR) */
-/* The dynamic loader (#254): just above the mmap area, below the stack. */
-#define INTERP_BASE  LP_MMAP_TOP
+#define PIE_BASE     0x555555554000ULL   /* where Linux puts a PIE, without or before randomizing */
+
+/* ---- Where things go (include/core/vm.h) ---- */
+
+static bool g_aslr = true;
+void proc_set_aslr(bool on) { g_aslr = on; }
+bool proc_aslr(void) { return g_aslr; }
+
+typedef struct {
+    uint64_t pie, mmap_top, stack_top;
+    uint64_t brk_gap;        /* from the last segment to the heap */
+    uint64_t sp_gap;         /* from the strings on the stack to what is below */
+} layout_t;
+
+/* As much randomness as Linux on x86-64: 28 bits of pages for a PIE and for
+ * mmap, 22 for the stack, and its offset in a page; 32 MiB for the heap. */
+static layout_t layout(const process_t* p) {
+    layout_t l = { PIE_BASE, LP_MMAP_TOP, LP_LINUX_STACK_TOP, 0, 0 };
+    uint64_t r[4];
+    if (!g_aslr || proc_arch(p)->no_random || kentropy_fill(r, sizeof(r)) != ENTROPY_REC_OK) return l;
+    const uint64_t stack_span = 1ULL << 34;
+    l.pie += (r[0] & ((1ULL << 28) - 1)) << 12;
+    l.brk_gap = (r[0] >> 32 & 0x1FFF) << 12;
+    l.stack_top = LP_USER_END - ((r[1] & ((1ULL << 22) - 1)) << 12);
+    l.sp_gap = r[1] >> 32 & 0x1FF0;
+    /* Below any stack, with room for the dynamic loader above it. */
+    l.mmap_top = LP_USER_END - stack_span - LP_LINUX_STACK_SIZE - (64ULL << 20) - ((r[2] & ((1ULL << 28) - 1)) << 12);
+    return l;
+}
 
 #define MAX_PHDRS    64
 
@@ -508,8 +536,10 @@ static bool load_elf(process_t* p, const lp_image_t* img, const proc_args_t* arg
     vm_space_t* s = p->address_space;
     uint64_t phdr_va = 0;
     uint64_t brk = 0;             /* the page after the highest segment */
-    /* A PIE (static or not) is loaded at a fixed base. */
-    uint64_t base = eh->type == ET_DYN ? PIE_BASE : 0;
+    /* A PIE (static or not) goes where the layout says. */
+    layout_t at = { PIE_BASE, LP_MMAP_TOP, LP_LINUX_STACK_TOP, 0, 0 };
+    if (linux_abi) at = layout(p);
+    uint64_t base = eh->type == ET_DYN ? at.pie : 0;
     /* A dynamically linked program (#254): its loader comes from the
      * filesystem, and the program starts there. */
     const lp_image_t* interp = 0;
@@ -530,13 +560,13 @@ static bool load_elf(process_t* p, const lp_image_t* img, const proc_args_t* arg
     uint64_t entry = base + eh->entry;
     if (interp) {
         uint64_t itop = 0;
-        if (!map_segments(s, &ld, INTERP_BASE, "interp", 0, &itop)) return false;
-        entry = INTERP_BASE + ld.eh.entry;
+        if (!map_segments(s, &ld, at.mmap_top, "interp", 0, &itop)) return false;
+        entry = at.mmap_top + ld.eh.entry;
     }
     /* Stack. A Linux program's is 8 MiB at the top of the lower half, its
      * pages mapped as they are touched (#239); an embedded program's is a few
      * pages, all mapped. */
-    uint64_t stack_top = linux_abi ? LP_LINUX_STACK_TOP : LP_STACK_TOP;
+    uint64_t stack_top = linux_abi ? at.stack_top : LP_STACK_TOP;
     uint64_t stack_lo = stack_top - (linux_abi ? LP_LINUX_STACK_SIZE : LP_STACK_PAGES * PAGE_SIZE);
     if (!vmm_create_region(s, stack_lo, stack_top - stack_lo,
                            VMM_FLAG_READ | VMM_FLAG_WRITE | VMM_FLAG_USER,
@@ -546,7 +576,10 @@ static bool load_elf(process_t* p, const lp_image_t* img, const proc_args_t* arg
     for (uint64_t va = stack_lo; !linux_abi && va < stack_top; va += PAGE_SIZE) {
         if (!map_zeroed(s, va, PAGE_USER | PAGE_WRITABLE)) return false;
     }
-    if (linux_abi) vm_set_brk(p, brk);
+    if (linux_abi) {
+        vm_set_brk(p, brk + at.brk_gap);
+        proc_arch(p)->mmap_top = at.mmap_top;
+    }
 
     memset(&p->context, 0, sizeof(p->context));
     p->context.rip = entry;
@@ -558,7 +591,7 @@ static bool load_elf(process_t* p, const lp_image_t* img, const proc_args_t* arg
     p->entry_point = entry;
     p->stack_start = stack_lo;
     p->stack_end = stack_top;
-    if (linux_abi) return linux_initial_stack(p, eh, phdr_va, base, interp ? INTERP_BASE : 0, stack_top, args);
+    if (linux_abi) return linux_initial_stack(p, eh, phdr_va, base, interp ? at.mmap_top : 0, stack_top, at.sp_gap, args);
     return true;
 }
 

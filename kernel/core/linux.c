@@ -83,6 +83,14 @@ static int64_t sys_prctl(process_t* p, uint64_t op, uint64_t a) {
     }
 }
 
+#define ADDR_NO_RANDOMIZE 0x0040000
+
+static int64_t sys_personality(process_t* p, uint64_t persona) {
+    int64_t old = proc_arch(p)->no_random ? ADDR_NO_RANDOMIZE : 0;
+    if ((uint32_t)persona != 0xFFFFFFFFu) proc_arch(p)->no_random = (persona & ADDR_NO_RANDOMIZE) != 0;
+    return old;
+}
+
 static int64_t sys_prlimit(process_t* p, uint64_t resource, uint64_t old) {
     if (!old) return 0;
     uint64_t lim[2] = { RLIM_INFINITY, RLIM_INFINITY };
@@ -257,6 +265,7 @@ lx_after_t linux_syscall(process_t* p) {
                              r = 0; break;
     case LX_uname:           r = sys_uname(p, a0); break;
     case 99:                 r = sys_sysinfo(p, a0); break;
+    case 135:                r = sys_personality(p, a0); break;
     case 157:                r = sys_prctl(p, a0, a1); break;
     case LX_arch_prctl:      r = sys_arch_prctl(p, a0, a1); break;
     case LX_set_tid_address: proc_arch(p)->clear_child_tid = a0; r = p->pid; break;

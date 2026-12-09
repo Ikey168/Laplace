@@ -14,7 +14,7 @@ NASM    ?= nasm
 CC      ?= gcc
 LD      ?= ld
 OBJCOPY ?= objcopy
-QEMU    ?= qemu-system-x86_64
+QEMU    ?= tools/qemu-tcg-max      # qemu-system-x86_64, with a TCG CPU that does not say QEMU
 GRUB_MKRESCUE ?= grub-mkrescue   # needs grub-pc-bin, xorriso, mtools
 
 VERSION := $(shell cat VERSION)

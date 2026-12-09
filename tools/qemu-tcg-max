@@ -11,4 +11,10 @@ real=${QEMU_BIN:-qemu-system-x86_64}
 for a in "$@"; do
     case "$a" in -cpu|-enable-kvm) exec "$real" "$@" ;; esac
 done
-exec "$real" -cpu max "$@"
+
+# It says what an AMD EPYC 7763 says, not that it is QEMU: programs that look
+# for a virtual machine read CPUID, which cannot be trapped under TCG. RDRAND,
+# RDSEED, and RDPID cannot be either, and would not replay: it has none.
+# tools/laplace-run has the same line.
+cpu="max,hypervisor=off,tcg-cpuid=off,vendor=AuthenticAMD,family=25,model=1,stepping=1,3dnow=off,3dnowext=off,rdrand=off,rdseed=off,rdpid=off,model-id=AMD EPYC 7763 64-Core Processor"
+exec "$real" -cpu "$cpu" "$@"

@@ -37,7 +37,7 @@ done
 
 out=$(timeout 300 "$QEMU" -m 256M -display none -no-reboot \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-    -kernel build/laplace.elf -append "run=\"musl_vmprobe overflow\" selftest exit" \
+    -kernel build/laplace.elf -append "run=\"musl_vmprobe overflow\" noaslr selftest exit" \
     -serial stdio -serial null -serial null 2>&1 | tr -d '\r' || true)
 echo "$out" | grep -E "monitor: stopped|selftest: verify" | sed "s/^/  [overflow] /"
 check "$out" "stopped \(fault: pid 1 SIGSEGV \(vector 14 error [46] address 7fffff7ef[0-9a-f]{3}\)\)" \

@@ -200,7 +200,25 @@ static void unpack(void) {
            "code past the end of the file ran %s\n", yes(rd), yes(wr), yes(size), yes(ran == 42));
 }
 
+/* Does the CPU say it is virtual? */
+static void identity(void) {
+    uint32_t r[4], t[13];
+    char cpu[49] = "";
+    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(1), "c"(0));
+    int bit = r[2] >> 31;
+    __asm__ volatile("cpuid" : "=a"(t[0]), "=b"(t[1]), "=c"(t[2]), "=d"(t[3]) : "a"(0x40000000), "c"(0));
+    t[4] = 0;
+    for (uint32_t i = 0; i < 3; i++) {
+        __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(0x80000002 + i), "c"(0));
+        memcpy(cpu + 16 * i, r, 16);
+    }
+    const char* v = (const char*)&t[1];
+    int named = strstr(v, "TCG") || strstr(v, "KVM") || strstr(v, "Micro") || strstr(v, "VMware") || strstr(cpu, "QEMU") || strstr(cpu, "KVM");
+    printf("identity: \"%s\", no hypervisor bit %s, no hypervisor's name %s\n", cpu, yes(!bit), yes(!named));
+}
+
 int main(void) {
+    identity();
     timing();
     double idle = rate(0), busy = rate(1);
     printf("clock: the counter runs at %.2f GHz asleep, %.2f GHz read in a loop: the same %s\n", idle, busy,

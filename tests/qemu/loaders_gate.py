@@ -3,7 +3,8 @@
 
 1. user/linux/loaders.c runs copies of itself from a file it wrote, deleted while
    it runs, and from a memfd; shares memory between processes; traces and is
-   traced; sets traps for a debugger; and reads what /proc says of the machine.
+   traced; sets traps for a debugger; and reads what /proc says of the machine;
+   its addresses change from run to run unless it asks otherwise.
    Every check it makes also holds on Linux. Recorded under TCG, and under KVM
    where /dev/kvm is usable, at several keyframe intervals, it replays
    byte-exact.
@@ -13,18 +14,20 @@
 
 import os
 import re
+import subprocess
 import sys
+import tempfile
 
 import antidebug_gate as ad
 import targets_gate as tg
 from targets_gate import ROOT, check, field
 
-CHECKS = 31
+CHECKS = 35
 
 
-def gate_run(name, accel, interval):
-    out = ad.boot(f"run=musl_loaders interval={interval} keyframes=64", accel)
-    lines = re.findall(r"(?m)^(?:exec|memfd|shared|ptrace|traps|machine): .*: (?:yes|NO)$", out)
+def gate_run(name, accel, interval, run="musl_loaders", seed=None):
+    out = ad.boot(f"run={run} interval={interval} keyframes=64", accel, seed)
+    lines = re.findall(r"(?m)^(?:exec|memfd|shared|ptrace|traps|addresses|machine): .*: (?:yes|NO)$", out)
     bad = [l for l in lines if l.endswith("NO")]
     for l in bad:
         print(f"  [{name}] {l}")
@@ -33,6 +36,19 @@ def gate_run(name, accel, interval):
     tg.show(name, out, r"selftest: (verify rc|first divergence)")
     check(re.search(r"selftest: verify rc=0: [0-9]+ epochs replayed, 0 diverged", out) is not None,
           f"{name}: every retained epoch replays byte-exact")
+
+
+def gate_pie():
+    """The same, position-independent: the program moves too."""
+    with tempfile.TemporaryDirectory() as d:
+        elf = os.path.join(d, "pie")
+        subprocess.run([os.environ.get("MUSL_CC", "musl-gcc"), "-march=x86-64", "-static-pie", "-fPIE", "-O2", "-o", elf,
+                        os.path.join(ROOT, "user", "linux", "loaders.c")], check=True)
+        seed = tg.seed_image([(elf, "/bin/pie")])
+    try:
+        gate_run("pie", [], 20, "/bin/pie", seed)
+    finally:
+        os.unlink(seed)
 
 
 def gate_shared():
@@ -60,6 +76,7 @@ def main():
             gate_run(f"kvm, {interval} ms", ["-enable-kvm", "-cpu", "host"], interval)
     else:
         print("[skip] /dev/kvm is not usable", flush=True)
+    gate_pie()
     gate_shared()
     if tg.FAILS:
         print(f"FAILED: {tg.FAILS} check(s)")

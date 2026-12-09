@@ -28,6 +28,12 @@
   `SA_RESTART`, and calls that go on after a signal nobody handles.
 - `/proc` has what programs commonly read about processes and the machine, and
   directories; `uname` and `cpuid` do not say the machine is Laplace or virtual.
+- Programs load at random addresses, as on Linux: position-independent code, the
+  dynamic loader, `mmap`, the heap, and the stack. The addresses are recorded.
+  `noaslr` on the command line, or `personality(ADDR_NO_RANDOMIZE)`, fixes them.
+- Under TCG, `make run` and `tools/laplace-run` give the guest a CPU that does not
+  say it is QEMU, and that has no `rdrand`, `rdseed`, or `rdpid`, which could not
+  be replayed.
 - `memfd_create` and `msync`: UPX-packed programs run.
 - Fixed: a replay could miss a preemption point under TCG after an instruction
   that leaves flags undefined (`bt`, shifts), as QEMU computes them differently

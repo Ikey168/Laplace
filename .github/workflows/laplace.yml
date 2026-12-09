@@ -193,6 +193,33 @@ jobs:
       - name: The release tarball works on its own (make dist-test)
         run: make dist-test
 
+  # The QEMU of Ubuntu 24.04 (8.2), whose emulator differs from 10's where
+  # breakpoints, RF, and INT1 are concerned.
+  qemu8:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    needs: unit-tests
+    env:
+      QEMU: ${{ github.workspace }}/tools/qemu-tcg-max
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm musl-tools qemu-system-x86 gdb upx-ucl
+          qemu-system-x86_64 --version
+      - name: Self-test, on QEMU's default CPU and the tools' one
+        run: |
+          make
+          make selftest QEMU=qemu-system-x86_64
+          make selftest
+      - name: Programs that look for a debugger, and that make and trace others
+        run: |
+          UPX_REQUIRED=1 python3 tests/qemu/antidebug_gate.py
+          python3 tests/qemu/loaders_gate.py
+      - name: Heisenbug debugged backward over MCP and gdb
+        run: python3 tests/qemu/timetravel_e2e.py
+
   # Recording overhead (#255): not a gate. Every push to main measures the
   # table under TCG and KVM and keeps it as an artifact.
   bench:
