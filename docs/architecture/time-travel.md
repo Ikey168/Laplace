@@ -84,8 +84,8 @@ a keyframe at once. The vDSO (`user/vdso/vdso.c`) reads the time through a syste
 call.
 
 **Process memory** (#239, `kernel/core/vm.c`). An address space is a sorted
-list of regions and the pages present in them, at fixed places (no
-randomization): ELF segments, the `brk` heap after the highest one, `mmap`
+list of regions and the pages present in them, at random places that are
+recorded, or with `noaslr` at fixed ones: ELF segments, the `brk` heap after the highest one, `mmap`
 top-down from 0x7FFF00000000, and for Linux programs an 8 MiB stack below
 0x7FFFFFFF0000. Pages appear on first touch: a not-present fault inside a
 region that allows the access maps a zeroed page and resumes the instruction.
