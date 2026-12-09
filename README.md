@@ -1,53 +1,30 @@
 # Laplace
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![CI](https://github.com/Ikey168/Laplace/actions/workflows/laplace.yml/badge.svg)](https://github.com/Ikey168/Laplace/actions/workflows/laplace.yml)
-[![Architecture](https://img.shields.io/badge/Architecture-x86__64-blue.svg)]()
-[![Boot](https://img.shields.io/badge/Boot-Multiboot-orange.svg)]()
-
 > *"An intellect which at a certain moment would know all forces that set nature
 > in motion, and all positions of all items of which nature is composed... for
 > such an intellect nothing would be uncertain, and the future just like the
 > past would be present before its eyes."*
->
 > Pierre-Simon Laplace, *A Philosophical Essay on Probabilities* (1814)
 
-**Laplace is a time-traveling debugger built as an operating system.** Record a
-session, then scrub the whole machine backward: step back from the crash, run
-backward to a breakpoint, or ask where a value was last written and land there.
+**Laplace is a time-traveling debugger built as an operating system: the kernel journals every nondeterministic input as it runs, so any past moment of the whole machine (every process and the schedule between them) can be reconstructed exactly, on demand.** You drive it from stock gdb (`reverse-stepi`, `reverse-continue`, watchpoints) or from an AI agent over MCP (`watch_last_write`, `rewind_to`, `verify_replay`), both served by the kernel while the machine is stopped.
 
-Heisenbugs die on the operating table: rerun the program and the schedule
-shifts, the timer reads change, the entropy differs, and the crash is gone.
-Laplace attacks that at the root. The OS records every nondeterministic input as
-it runs, so any past moment of the whole machine can be reconstructed exactly,
-as many times as you need. The bug cannot escape into a different interleaving,
-because the interleaving is part of the recording.
+[![CI](https://github.com/KrasForge/Laplace/actions/workflows/laplace.yml/badge.svg)](https://github.com/KrasForge/Laplace/actions/workflows/laplace.yml)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Release](https://img.shields.io/badge/release-v0.1.0-informational)](#quick-start)
+[![Arch](https://img.shields.io/badge/arch-x86__64-lightgrey)](docs/architecture/hardware.md)
 
-The name is the thesis. Laplace's demon, the intellect in the epigraph, is
-fiction in physics; here it is an implementation: a recorded state of the
-machine plus the journal of everything nondeterministic that followed
-determines every later moment, and the kernel recomputes any of them on demand.
+[See It](#see-it) · [Quick Start](#quick-start) · [Architecture](#architecture) · [Verification](#capabilities--verification) · [Benchmarks](#benchmarks) · [Limits](#limits--non-goals) · [Docs](docs/README.md)
 
-Two front ends drive it, both served from inside the kernel while the machine is
-stopped:
+---
 
-- **gdb**: stock gdb attaches with `target remote` and debugs the recorded
-  machine in both directions: `reverse-stepi`, `reverse-continue`, hardware
-  watchpoints and breakpoints, registers, memory, and every thread of every process as a gdb thread.
-- **MCP**: an MCP client (an AI agent) connects through `tools/laplace-mcp` and
-  gets tools like `watch_last_write`, `rewind_to`, `reverse_stepi`,
-  `read_memory`, and `verify_replay`. Agents are bad at exactly what this is
-  good at: reproducing a flaky bug and keeping the world stable between
-  attempts.
-
-## See it
+## See It
 
 A planted heisenbug (`user/laplace/heisenbug.c`): an off-by-one ring write that
 fires only when preemption, the clock, and a random payload line up. Laplace
-records the machine until the program's assertion stops it, then an agent asks
-who clobbered the value, over MCP, and gets the exact instruction:
+records the machine until the program's assertion stops it. Then an agent asks,
+over MCP, who clobbered the value, and gets the exact instruction:
 
-```
+```text
 [run ] break: pid 1 asserted (code bad) at epoch 14, step 1689
   mcp> read_memory(pid=1, addr=0x40001100, len=4)
        pid=1 addr=0x40001100 len=4 bytes=e4290000 u32=10724       # should be 48
@@ -63,9 +40,9 @@ who clobbered the value, over MCP, and gets the exact instruction:
        byte-exact: epochs_checked=14 epochs_diverged=0
 ```
 
-and gdb, attached to the same stopped machine:
+Stock gdb, attached to the same stopped machine:
 
-```
+```text
 (gdb) watch -l g.batch_limit
 (gdb) reverse-continue
 Thread 1 hit Hardware watchpoint 1: -location g.batch_limit
@@ -75,107 +52,209 @@ New value = 48
 42	    g.ring[slot] = payload;
 ```
 
-Every past moment in that session is reconstructed by restoring a keyframe
-from the disk and re-executing the recorded processes. `verify_replay`
-re-executes every retained epoch and compares checksums of all memory, all
-registers, the process table, and the scheduler with the ones recorded live.
+*Each past moment is rebuilt by restoring a keyframe from the disk and
+re-executing the recorded processes; `verify_replay` re-executes every retained
+epoch and compares checksums of all memory, registers, the process table, and
+the scheduler against the live recording. The session is
+[`tests/qemu/timetravel_e2e.py`](tests/qemu/timetravel_e2e.py), run by CI on
+every push; a recording is in `docs/media/laplace-heisenbug.cast`
+(`asciinema play`).*
 
-Recording of the full session (`asciinema play docs/media/laplace-heisenbug.cast`)
-is `tests/qemu/timetravel_e2e.py`, which CI runs on every push:
+<details>
+<summary>Contents</summary>
+
+- [Why This Exists](#why-this-exists)
+- [Quick Start](#quick-start)
+- [Architecture](#architecture)
+- [Capabilities & Verification](#capabilities--verification)
+- [Benchmarks](#benchmarks)
+- [Limits & Non-Goals](#limits--non-goals)
+- [Testing](#testing)
+- [Project Structure](#project-structure)
+- [Roadmap](#roadmap)
+- [Documentation, References & License](#documentation-references--license)
+
+</details>
+
+---
+
+## Why This Exists
+
+Heisenbugs die on the operating table: rerun the program and the schedule
+shifts, the timer reads change, the entropy differs, and the crash is gone.
+Existing record/replay debuggers either record one process tree from the
+outside or a whole virtual machine from underneath. Laplace moves the recorder
+inside the OS: time travel is a kernel service that owns its keyframes, its
+input journal, its replay, and a divergence detector that checksums the whole
+machine at every epoch boundary on both runs. The interleaving cannot escape,
+because it is part of the recording. The trade-off: the programs must run on
+Laplace's kernel (unmodified Linux x86-64 binaries do), on one CPU.
+
+| Approach / Tool | Core Mechanism | Strength | Where Laplace Differs |
+| :--- | :--- | :--- | :--- |
+| **rr** | Records Linux processes from outside via ptrace and performance counters | Runs on a stock Linux host at low overhead | The unit of replay is the whole machine: every process, the scheduler, the filesystem, and the network frames, with byte-exact verification built in |
+| **Emulator record/replay** (QEMU, Simics) | Records device and interrupt inputs beneath an unmodified guest | Any guest OS | Replay knows OS semantics: processes, threads, and system calls are first-class, and positions are `(epoch, step, instruction)`, not emulator ticks |
+| **Laplace** | The kernel journals preemption, clock, entropy, console, and network inputs between whole-system keyframes | Reverse debugging from gdb or an MCP agent; recordings survive a reboot | Needs its own kernel; one CPU; QEMU (TCG/KVM) is the tested platform |
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- x86-64 Linux host with `qemu-system-x86_64` (QEMU 8+; TCG or KVM) and `gdb`
+- To build from source: `gcc`, `make`, `nasm`, `musl-tools`, `python3`
+- For `make iso`: `grub-pc-bin`, `xorriso`, `mtools`
 
 ```bash
-make                                  # kernel + user programs (needs gcc, nasm)
-python3 tests/qemu/timetravel_e2e.py  # boot, record, debug backward over MCP and gdb
-make selftest                         # in-kernel: verify every epoch, catch a perturbed replay
-bash scripts/test/qemu_persistence_demo.sh   # pull the power, boot, resume
+# Ubuntu/Debian
+sudo apt-get install -y gcc make nasm musl-tools qemu-system-x86 gdb python3
 ```
 
-## Install a release
+### Install / Run
 
-Each [release](https://github.com/Ikey168/Laplace/releases) has a tarball with
-the kernel, a GRUB ISO, a seed image with Lua, SQLite, and a dynamically linked
-program, the user programs with their symbols, and the tools. It needs only
-`qemu-system-x86_64` (and gdb to debug):
+From a [release](https://github.com/KrasForge/Laplace/releases) tarball (kernel,
+GRUB ISO, a seed image with Lua, SQLite, and a dynamically linked program, the
+user programs with symbols, and the tools; needs only QEMU and gdb):
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS
 tar xzf laplace-0.1.0-x86_64.tar.gz && cd laplace-0.1.0-x86_64
-tools/laplace-run                                  # the heisenbug demo, recording to ./laplace-disk.img
+tools/laplace-run                                      # the heisenbug demo, recording to ./laplace-disk.img
 gdb programs/heisenbug.elf -ex 'target remote :1235'   # once the machine stops
-tools/laplace-run --disk lua.img 'run="/bin/lua /scripts/gate.lua"'
-tools/laplace-run --disk test.img selftest exit    # record, verify every epoch, exit 0 on success
 ```
 
-`tools/laplace-run --help` lists its options (`--kvm`, `--disk`, `--seed`,
-`--mem`, `--cpu`). Under TCG it gives the guest QEMU's `max` CPU, under an AMD EPYC's name: the release's
-Linux programs are built on a distribution compiled for x86-64-v3, so under
-KVM or on a physical machine they need a Haswell-or-later CPU
-([details](docs/architecture/hardware.md#which-cpu-the-guest-needs)). `boot/laplace.iso` boots a BIOS machine or `qemu -cdrom`. From a
-source tree, `make dist` builds the tarball and `make dist-test` boots it
-unpacked elsewhere. Changes per version: [`CHANGELOG.md`](CHANGELOG.md).
-
-## Using the debugger
+From source:
 
 ```bash
-make run    # QEMU: console on stdio, gdb on :1235 (COM2), MCP on :1236 (COM3),
-            # recording to build/disk.img, guest port 8080 on the host's :8080.
-            # APPEND="run=counter" picks programs (APPEND="run=musl_httpd": a web server).
+git clone https://github.com/KrasForge/Laplace.git && cd Laplace
+make            # build/laplace.elf and build/user/*.elf
+make selftest   # boot, record the heisenbug, verify the replay, exit
+make run        # boot for real and attach gdb / MCP
 ```
 
-When the machine stops (an assertion, a fault, the last process exiting, or a
-debugger connecting while it runs) the kernel serves both ports:
+### Primary Interfaces
 
-```
-$ gdb build/user/heisenbug.elf -ex 'set remotetimeout 120' -ex 'target remote :1235'
+`make run` boots QEMU with the console on stdio, gdb on `:1235` (COM2), MCP on
+`:1236` (COM3), recording to `build/disk.img`, and guest port 8080 forwarded to
+the host's `:8080`. When the machine stops (an assertion, a fault, the last
+process exiting, or a debugger connecting) the kernel serves both ports:
+
+```bash
+# gdb, in both directions
+gdb build/user/heisenbug.elf -ex 'set remotetimeout 120' -ex 'target remote :1235'
 (gdb) reverse-stepi
 (gdb) monitor where
 (gdb) monitor verify
 
-$ claude mcp add laplace -- /path/to/Laplace/tools/laplace-mcp --port 1236
+# MCP, for an agent
+claude mcp add laplace -- /path/to/Laplace/tools/laplace-mcp --port 1236
 ```
 
 `continue` (gdb) or `resume` (MCP) at the end of the recording runs the machine
-live again, still recording, until the next stop. How-tos:
-[gdb reverse debugging](docs/testing/reverse-debugging.md) and
+live again, still recording. How-tos: [gdb reverse debugging](docs/testing/reverse-debugging.md),
 [driving time travel from MCP](docs/testing/mcp-server.md).
 
-## Why the debugger is an operating system
+Other workloads:
 
-Record/replay debuggers exist: rr records single Linux processes from the
-outside, and emulator-level record/replay (QEMU, Simics) records a virtual
-machine from underneath. Laplace moves the recorder inside: time travel is an OS
-service. The kernel owns its keyframes, its input journal, its replay, and a
-divergence detector that checksums the whole machine at every epoch boundary on
-both runs. The unit of replay is every process on the machine and the schedule
-between them.
+```bash
+make run APPEND="run=musl_httpd"                                 # a web server on :8080
+tools/laplace-run --disk lua.img 'run="/bin/lua /scripts/gate.lua"'
+tools/laplace-run --disk test.img selftest exit                  # record, verify every epoch, exit 0 on success
+```
 
-It works like film: a **keyframe** (a whole-system checkpoint) every interval,
-and between keyframes a CRC-protected **journal** of every nondeterministic
-input the programs can observe:
+<details>
+<summary>All launcher flags, kernel options, and build targets</summary>
 
-- preemption: the step (kernel entry) at which every involuntary context switch
-  happened, and replay forces the same ones; a timer interrupt in user code
-  becomes an entry of its own, journaled by the program's state at that
-  instruction (registers, extended state, the pages it dirtied), which a replay
-  finds again with a hardware breakpoint
-- clock reads (`SYS_TIME`)
-- entropy (`SYS_RANDOM`)
+**`tools/laplace-run`** (`--help` for the full text)
 
-Restoring the nearest keyframe and re-executing with the journaled inputs
-reconstructs any `(epoch, step, instruction)` in the retained window.
-Instruction precision comes from single-stepping the last segment with the trap
-flag; breakpoints and watchpoints use the CPU's debug registers while replaying.
-The keyframe ring and one journal per keyframe live on the disk and survive a
-reboot.
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--disk FILE` | `laplace-disk.img` | the recording's disk (created, 1 GiB sparse, if missing) |
+| `--seed FILE` | demo seed | the filesystem's seed image (`/bin/lua`, `/bin/sqlite3`, `/bin/hello_dyn`) |
+| `--kvm` | off | run under KVM (`-enable-kvm -cpu host`) |
+| `--cpu MODEL` | `max` | guest CPU under TCG; distribution builds for x86-64-v3 need BMI2 and AVX2 ([details](docs/architecture/hardware.md#which-cpu-the-guest-needs)) |
+| `--mem SIZE` | `512M` | guest memory |
+| `--no-net` | off | no network card |
+| `GDB_PORT` / `MCP_PORT` / `HTTP_PORT` | `1235` / `1236` / `8080` | host ports (environment variables) |
 
-Full design, module map, and limits:
-[`docs/architecture/time-travel.md`](docs/architecture/time-travel.md).
+**Kernel command line** (`make run APPEND="..."`, or trailing arguments to `laplace-run`)
 
-## The substrate: orthogonal persistence
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `run=a,b,c` | `heisenbug,noise,noise` | programs to start on a cold boot, with arguments: an embedded name (`heisenbug`, `noise`, `counter`, `hello`, `musl_hello`, ...) or a module path from `-initrd`, e.g. `run="/args.elf one two",noise` |
+| `root=PATH` | first cpio module | the filesystem's seed image (`make run` passes `rootfs/`) |
+| `env="A=1 B=2"` | — | environment of every Linux program |
+| `interval=N` | `100` | keyframe cadence in timer ticks (1 ms each) |
+| `keyframes=N` | `16` | retained keyframes: the rewind horizon |
+| `dirty=N` | `8192` | also take a keyframe once an epoch dirties N pages |
+| `pool=N` | `64` | without an IDE/AHCI disk: the RAM disk's page pool in MiB |
+| `fresh` | off | ignore a recording on the disk and cold-boot |
+| `stop_after=N` | — | stop for the debugger after N keyframes |
+| `noaslr` | off | load programs at the same addresses every run |
+| `bench` / `bench=run` | off | print run cost and verify/replay/rewind/reverse-stepi times ([benchmarks](docs/benchmarks.md)) |
+| `norecord` | off | run without recording (the benchmarks' baseline) |
+| `sabotage=clock` / `sabotage=entropy` | off | test hook: perturb every replayed clock read or random payload; `selftest` must report divergence |
 
-The recorder falls out of a stranger property: Laplace is a persistent OS. The
-periodic whole-system checkpoints that make power cuts harmless are exactly the
-keyframes time travel needs. A program does **nothing special** to be durable:
+**Make targets**
+
+| Target | Description |
+| :--- | :--- |
+| `make` | kernel, user programs, and the seed image |
+| `make run` | boot in QEMU with gdb and MCP ports and a disk |
+| `make selftest` | in-kernel verification; exits QEMU with the result |
+| `make test` | `selftest` plus every in-QEMU end-to-end gate |
+| `make iso` | GRUB rescue ISO for BIOS machines (`boot/laplace.iso` in a release) |
+| `make dist` / `make dist-test` | build the release tarball / boot it unpacked elsewhere |
+
+</details>
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Machine["Laplace kernel (kernel/core/)"]
+        P["Processes<br/>Laplace int 0x80 + Linux syscall ABI"] -->|kernel entry = one step| R["Recorder<br/>preemption · clock · entropy<br/>console · network frames"]
+        R --> J[("Journal per keyframe<br/>CRC-protected")]
+        CK["Checkpoint<br/>COW marking, incremental"] --> K[("Keyframe ring<br/>page pool on IDE/AHCI")]
+        K --> RP["Replay engine<br/>restore + re-execute"]
+        J --> RP
+        RP --> D["Divergence detector<br/>whole-machine checksum per epoch"]
+        RP --> N["Navigation<br/>rewind · reverse step · reverse break · watch_last_write"]
+    end
+    N --> G["gdbstub (COM2)"] --> GDB["stock gdb"]
+    N --> M["MCP server (COM3)"] --> B["tools/laplace-mcp"] --> A["AI agent"]
+```
+
+* **Kernel as a deterministic step machine:** the kernel runs with interrupts
+  disabled, so each kernel entry is an atomic, deterministic step. One CPU,
+  round-robin scheduler, per-process 4-level page tables, ring-3 processes
+  speaking either Laplace's `int 0x80` or the Linux `syscall` ABI.
+* **Keyframes + journal, like film:** a whole-system keyframe every interval
+  (100 ms by default) and, between keyframes, a journal of every input a program
+  can observe. A timer interrupt in user code is journaled by the program's state
+  at that instruction (registers, extended state, dirtied pages), and replay finds
+  it again with a hardware breakpoint. User `rdtsc`/`rdtscp` are trapped and
+  journaled; `cpuid` is answered from a recorded table where the CPU supports
+  CPUID faulting.
+* **Positions are `(epoch, step, instruction)`:** restore the nearest keyframe,
+  re-execute with the journaled inputs, then single-step the last segment with
+  the trap flag. Breakpoints and watchpoints use the CPU's debug registers during
+  replay.
+* **Verification is built in:** every epoch boundary is checksummed on the live
+  run and on every replay (memory, registers, x87/SSE/AVX state, process table,
+  scheduler). A divergence names the instruction that caused it.
+* **Orthogonal persistence is the substrate:** a checkpoint marks every writable
+  page copy-on-write; the first write preserves the pre-checkpoint image, and the
+  keyframe is written at a later kernel entry. Keyframes are incremental
+  (reference-counted page pool), double-buffered with a superblock flip as the
+  commit point, CRC-checked, and the boot path resumes from the newest valid
+  one. The same keyframes that make power cuts harmless are the ones time travel
+  rewinds to.
+
+A program does nothing special to be durable:
 
 ```c
 /* user/laplace/counter.c: the entire persistence "logic" */
@@ -183,263 +262,250 @@ static uint64_t counter;
 for (;;) { counter++; if (counter % 20000 == 0) print(counter); sys_yield(); }
 ```
 
-`scripts/test/qemu_persistence_demo.sh` boots it on an IDE disk, kills QEMU
-with SIGKILL, and boots again, four times:
+`scripts/test/qemu_persistence_demo.sh` kills QEMU with SIGKILL four times; each
+boot resumes from the newest durable keyframe and loses at most about one
+keyframe interval of work (`asciinema play docs/media/qemu-resume.cast`).
 
-```
-[boot 1] fresh disk: counted 20000 .. 420000, then power cut after 3s
-[boot 2] resumed from keyframe 24: counted 420000 .. 1000000 (had printed 420000 before the cut), cut after 4s
-         lost at most 20000 counts to the cut (work since the newest keyframe)
-[boot 3] resumed from keyframe 56: counted 1000000 .. 1320000 (had printed 1000000 before the cut), cut after 2.5s
-         lost at most 20000 counts to the cut (work since the newest keyframe)
-[boot 4] resumed from keyframe 75: counted 1340000 .. 1840000 (had printed 1320000 before the cut), cut after 3.5s
-         lost at most 0 counts to the cut (work since the newest keyframe)
-PASSED: the booted machine resumed from the IDE disk after every power cut
-```
+Deep-dive design notes: [time travel](docs/architecture/time-travel.md),
+[orthogonal persistence](docs/architecture/orthogonal-persistence.md)
+([v2](docs/architecture/orthogonal-persistence-v2.md)),
+[platforms](docs/architecture/hardware.md).
 
-A power cut loses only the work since the newest keyframe the disk has made
-durable: about one keyframe interval (100 ms by default), plus the time the
-disk takes to write and flush it. The demo checks that the loss stays a small
-part of each boot's work. (Recording:
-`asciinema play docs/media/qemu-resume.cast`.) A checkpoint marks
-every writable page read-only and copy-on-write; the first write to a marked
-page makes the kernel preserve its pre-checkpoint image, and the keyframe is
-written to the disk at a later kernel entry. Each keyframe region is
-double-buffered with a superblock flip as its commit point, CRC-checked, and the
-boot path resumes from the newest valid one. Design:
-[`docs/architecture/orthogonal-persistence.md`](docs/architecture/orthogonal-persistence.md).
+---
 
-## What works
+## Capabilities & Verification
 
-Everything in this table runs in the booted kernel and is exercised in CI
-(`.github/workflows/laplace.yml`):
+Everything below runs in the booted kernel and is exercised in CI
+([`.github/workflows/laplace.yml`](.github/workflows/laplace.yml)).
 
-| Capability | Tested by |
-|------------|-----------|
-| **Practical targets**, each recorded to its end, verified byte-exact, caught when replay is sabotaged (`sabotage=clock`: every clock read a tick late; `sabotage=entropy`: one random bit flipped), and debugged backward over MCP (`watch_last_write`) and stock gdb with no file argument (reverse-continue to a breakpoint): hello world; Lua 5.4 running a script from the seed image (floats, tables, the collector, file I/O); the SQLite 3.44 shell creating, filling, indexing, and querying a database file; a program that decrypts a config, beacons over loopback, and zeroes it, traced from the zeros back to the decrypting store; a pthreads lost-update race | `tests/qemu/targets_gate.py`, `tests/qemu/threads_gate.sh` |
-| Multiboot boot (QEMU `-kernel`, GRUB ISO), long mode, paging, ring-3 processes, system calls | every QEMU job; `make iso` |
-| Recording: keyframes with deferred copy-on-write writeback, one journal per keyframe, on an IDE or AHCI (SATA) disk | `make selftest`, e2e, `LAPLACE_DISK=ahci qemu_persistence_demo.sh` |
-| Under KVM (`-enable-kvm -cpu host`) as under TCG: the selftest, preemption, and e2e gates; the boot log reports the PMU (none on hosted runners) | CI KVM step; [`docs/architecture/hardware.md`](docs/architecture/hardware.md) |
-| Replay by re-executing the processes to any (epoch, step, instruction) | e2e, `make selftest` |
-| Byte-exact verification of every retained epoch; a perturbed replay is caught | `make selftest`, `verify_replay`, `monitor verify` |
-| Raw `rdtsc`/`rdtscp`/`cpuid` in user code replay exactly; a divergence names the instruction that caused it | `tests/qemu/determinism_gate.sh` |
-| x87/SSE/AVX state survives preemption, is in every keyframe, and is part of what replay verifies | `tests/qemu/fpu_gate.sh`, `make selftest` |
-| Unmodified static Linux programs (musl) run; their clock and random reads replay exactly | `tests/qemu/linux_gate.sh` |
-| Dynamically linked programs: a musl PIE through `ld-musl`, and the distribution's `lua5.4` package through glibc's `ld-linux` with libc, libm, libreadline, and libtinfo from the seed image, record and replay byte-exact (sabotage caught); gdb, with no file argument, lists the shared libraries (`qXfer:libraries-svr4`, `qXfer:auxv`), loads their symbols, and reverse-continues to `write` in libc | `tests/qemu/dynamic_gate.py` |
-| Programs load from outside the kernel (Multiboot modules, static and static-PIE) with argv and envp; a recording refuses to resume with changed binaries | `tests/qemu/loader_gate.sh` |
-| malloc, `mmap`/`munmap`/`mprotect`/`mremap`, `brk`, and a demand-paged stack replay exactly with keyframes between the calls, at 512 MiB and 4 GiB of RAM | `tests/qemu/vm_gate.sh` |
-| Files: a seed image, then a program's own files, in keyframes and checksums; unmodified Lua 5.4 runs a script from the image, writes a file and reads it back, and replays byte-exact; a recording refuses another seed | `tests/qemu/files_gate.sh` |
-| Inputs (clock reads, entropy, and later console and network) are one journaled record with payloads of any size: 10 MiB read in one epoch replays byte-exact; a replay whose input call differs from the recording stops at that step and is reported | `tests/qemu/input_gate.sh` |
-| Processes: 50 children fork (copy-on-write), exec, exit, and are reaped with their statuses; kill ends a child; rewinding between a fork and its exec shows both processes in gdb and MCP | `tests/qemu/proc_gate.sh` |
-| Programs that look for a debugger see what they see on Linux without one, under TCG and KVM: timing `rdtsc`, `cpuid`, and system calls, from the first reading on, `ptrace` on themselves, `TracerPid`, `cpuid`'s hypervisor and CPU names; a UPX-packed program unpacks itself through a memfd, replays byte-exact, and its wiped config is traced to the unpacked code that decrypted it | `tests/qemu/antidebug_gate.py` |
-| Loaders and protectors: a program runs copies of itself from a file it wrote, deleted while it runs, and from a memfd; processes share memory and futexes; one traces another (`int3` nanomites, single steps, changed system calls, attaching); trap flag and `int1` tricks; addresses that change from run to run; a vDSO; 38 checks that also hold on Linux, replayed byte-exact; MCP's watch_last_write in one process lands on another's store | `tests/qemu/loaders_gate.py` |
-| Go: a program with goroutines, a loopback connection, a child process, and a config it wipes records and replays byte-exact, plain and UPX-packed, and the config is traced back to RC4's store | `tests/qemu/go_gate.py` |
-| Threads: unmodified musl pthreads (mutexes, condition variables, join) record and replay byte-exact; two threads racing on a counter lose updates while recording, replay the same losses, and MCP's watch_last_write traces the overwritten update to the other thread's store | `tests/qemu/threads_gate.sh` |
-| Networking: an HTTP server (epoll, accept4) on the machine's e1000 answers requests from the host through QEMU's port forward while recording (one at a time, four at once, 64 KiB over many segments); the received frames are journaled, and the recording replays byte-exact with the link down; a loopback TCP/UDP client and server pair replays byte-exact | `tests/qemu/net_gate.py` |
-| Console input and pipes: a Lua REPL session typed on COM1 (with line editing) is journaled at the steps it is delivered and replays byte-exact with nothing attached; a shell-style `producer \| consumer` pipeline moves 300000 bytes through read, poll, and select with keyframes mid-pipeline; EOF, EAGAIN, poll timeouts, and EPIPE | `tests/qemu/console_gate.py` |
-| Preemption at any instruction without a counter: two loops with no system call interleave, a loop where only memory changes and `rep movsb` copies are preempted, a spin gets its timer's signals, and each replays byte-exact | `tests/qemu/preempt_gate.sh` |
-| Signals: SIGALRM from a timer interrupts a loop at journaled points with FPU state saved in the frame; a SIGSEGV handler recovers; masks, pending, sigsuspend, sigaltstack; every run replays byte-exact; an unhandled fault or abort() stops the machine and gdb shows the signal and the faulting line | `tests/qemu/signal_gate.sh` |
-| Blocking: a sleeping process and a working one replay byte-exact with each timer wake at its journaled step; a 10 s idle adds no steps and replays without waiting; a debugger stops the machine while everything waits | `tests/qemu/sleep_gate.sh` |
-| Incremental keyframes: 256 MiB resident records at about 24 pages per keyframe and replays without the evicted base keyframe; 64 MiB of malloc/free replays exactly | `tests/qemu/scale_gate.sh` |
-| gdb: registers (x87, SSE, AVX, fs_base by a target description), memory, every thread, the program read from the target, stepi/reverse-stepi, continue/reverse-continue, hardware breakpoints and watchpoints | e2e, `tests/qemu/threads_gate.sh` |
-| MCP: protocol handshake, 13 tools (threads, vector registers), stdio bridge | e2e, `tests/test_mcp.c` |
-| Resume live after debugging, recording continues | e2e |
-| Power cut and resume from the disk | `qemu_persistence_demo.sh` |
-| Overhead measured per workload (recording 1.1-1.6x for Lua, SQLite, malloc-heavy code under TCG; rewind in milliseconds), under TCG and KVM | `scripts/bench/overhead.py` (CI artifact, not a gate) |
+* **Real programs, backward:** hello world, Lua 5.4, the SQLite 3.44 shell, a
+  config-decrypting beacon, and a pthreads race are each recorded to their end,
+  verified byte-exact, caught when replay is sabotaged, and debugged backward
+  over MCP and stock gdb.
+* **Unmodified Linux binaries:** static musl, static-PIE, and dynamically linked
+  programs (musl's `ld-musl` and a distribution's glibc `ld-linux`), Go programs,
+  and UPX-packed executables, with files, processes, threads, signals, pipes,
+  sockets, `ptrace`, `/proc`, a vDSO, and randomized addresses.
+* **Whole-machine determinism:** preemption at any instruction, raw
+  `rdtsc`/`rdtscp`/`cpuid`, x87/SSE/AVX state, console input, and received
+  network frames all replay byte-exact; a perturbed replay is caught and the
+  divergent instruction named.
+* **Debugger front ends:** gdb with registers (x87, SSE, AVX, `fs_base`), memory,
+  every thread of every process, shared libraries, hardware breakpoints and
+  watchpoints in both directions; MCP with 13 tools, including
+  `watch_last_write` across processes sharing memory.
+* **Durable recordings:** keyframes and journals on an IDE or AHCI disk survive
+  power cuts; 256 MiB resident records at about 24 pages per keyframe.
+* **Anti-debug transparency:** programs that probe for a debugger by timing,
+  `cpuid`, `ptrace`, or `/proc` see what they see on Linux without one.
+* **Platforms:** QEMU TCG and KVM (`-enable-kvm -cpu host`).
 
-Limits, stated plainly:
+<details>
+<summary>Full verification matrix</summary>
 
-- One CPU. A process is preempted at any instruction, but a replay finds each
-  such point by trapping on its instruction: a preempted hot loop replays a
-  trap or two per iteration slower (no branch counter is used yet), 100 to
-  300x the recorded run under TCG ([`docs/benchmarks.md`](docs/benchmarks.md)).
-- The journaled inputs are preemption, clock, entropy, bytes typed on the
-  console (COM1), and frames the network card received (#253).
-- The network stack (#253) is small: IPv4 only (10.0.2.15 on QEMU's
-  user-mode network), no fragments, TCP that takes segments in order and has
-  no retransmission timer (the virtual link does not lose frames), no
-  TIME_WAIT, and AF_INET sockets only (no AF_UNIX, so no `socketpair`).
-  `EPOLLET` reports a file again once it was not ready in between, which is
-  what programs that read until `EAGAIN` rely on, not for every new arrival.
-- User `rdtsc`/`rdtscp` are trapped and journaled, and user `cpuid` is answered
-  from a recorded, masked table where the CPU has CPUID faulting (KVM, recent
-  bare metal; QEMU's emulator has none, so there `cpuid` runs natively).
-  `rdrand`, `rdseed`, and `rdpid` cannot be trapped: they are hidden from the
-  table, and a program that executes them anyway diverges; `verify` then names
-  the instruction and its address (#241).
-- A program that looks for a debugger or a recorder finds neither by timing
-  (short code, `cpuid`, and system calls show what they show on a CPU), by
-  `ptrace`, or in `/proc`, and `uname` and `cpuid` name no hypervisor. It can
-  still notice. Under TCG `cpuid` runs natively and says what QEMU's `-cpu` says:
-  `make run`, `tools/laplace-run`, and `tools/qemu-tcg-max` make that an ordinary
-  AMD CPU; a plain `qemu-system-x86_64` does not, and the kernel warns at boot. The time of short code with no loop is a model, so code that
-  measures caches sees every load hit. Time is hidden only from a program that
-  reads the counter itself, and one that waits by reading it 65536 times in a
-  row then sees it jump by milliseconds every 4096 reads, as if preempted.
-- `ptrace` has no debug registers (they read as 0), `PTRACE_LISTEN`, or
-  `PTRACE_SYSEMU`. `SIGSTOP` stops only a traced process. `/proc` and `/sys` have
-  what programs commonly read, not everything (`kernel/core/procfs.c`).
+| Capability | Verified By | Notes |
+| :--- | :--- | :--- |
+| Practical targets: hello world; Lua 5.4 running a script from the seed image; SQLite creating, filling, indexing, and querying a database; a program that decrypts a config, beacons over loopback, and zeroes it (traced from the zeros back to the decrypting store); a pthreads lost-update race | `tests/qemu/targets_gate.py`, `tests/qemu/threads_gate.sh` | Each is verified byte-exact, caught under `sabotage=clock` and `sabotage=entropy`, and debugged with `watch_last_write` and gdb `reverse-continue` |
+| Multiboot boot (QEMU `-kernel`, GRUB ISO), long mode, paging, ring-3 processes, system calls | every QEMU job; `make iso` | |
+| Recording: keyframes with deferred copy-on-write writeback, one journal per keyframe, on IDE or AHCI | `make selftest`, e2e, `LAPLACE_DISK=ahci qemu_persistence_demo.sh` | |
+| KVM as under TCG: selftest, preemption, and e2e gates | CI KVM step | Boot log reports the PMU (none on hosted runners) |
+| Replay to any `(epoch, step, instruction)` | e2e, `make selftest` | |
+| Byte-exact verification of every retained epoch; perturbed replay caught | `make selftest`, `verify_replay`, `monitor verify` | |
+| Raw `rdtsc`/`rdtscp`/`cpuid` replay exactly; divergence names the instruction | `tests/qemu/determinism_gate.sh` | |
+| x87/SSE/AVX state survives preemption, is in every keyframe, and is verified | `tests/qemu/fpu_gate.sh`, `make selftest` | |
+| Unmodified static Linux programs (musl); clock and random reads replay | `tests/qemu/linux_gate.sh` | |
+| Dynamically linked programs: musl PIE via `ld-musl`; distribution `lua5.4` via glibc `ld-linux` with libc, libm, libreadline, libtinfo | `tests/qemu/dynamic_gate.py` | gdb lists shared libraries (`qXfer:libraries-svr4`, `qXfer:auxv`) and reverse-continues to `write` in libc |
+| Programs loaded from Multiboot modules (static and static-PIE) with argv/envp; a recording refuses changed binaries | `tests/qemu/loader_gate.sh` | |
+| malloc, `mmap`/`munmap`/`mprotect`/`mremap`, `brk`, demand-paged stack, at 512 MiB and 4 GiB | `tests/qemu/vm_gate.sh` | |
+| Files: seed image plus a program's own files, in keyframes and checksums; a recording refuses another seed | `tests/qemu/files_gate.sh` | |
+| Inputs of any size as one journaled record (10 MiB in one epoch); a replay whose input call differs stops and is reported | `tests/qemu/input_gate.sh` | |
+| Processes: 50 children fork (COW), exec, exit, reaped; kill; rewinding between fork and exec shows both | `tests/qemu/proc_gate.sh` | |
+| Anti-debug: timing `rdtsc`, `cpuid`, system calls, self-`ptrace`, `TracerPid`, hypervisor/CPU names; UPX-packed program via memfd, its wiped config traced to the decrypting code | `tests/qemu/antidebug_gate.py` | TCG and KVM |
+| Loaders and protectors: self-exec from a deleted file and a memfd; shared memory and futexes; one process tracing another (`int3` nanomites, single steps, changed system calls); trap-flag and `int1` tricks; ASLR; vDSO; 38 checks that also hold on Linux | `tests/qemu/loaders_gate.py` | `watch_last_write` in one process lands on another's store |
+| Go: goroutines, loopback connection, child process, wiped config, plain and UPX-packed | `tests/qemu/go_gate.py` | Config traced back to RC4's store |
+| Threads: musl pthreads (mutexes, condvars, join); a racy counter loses the same updates on replay | `tests/qemu/threads_gate.sh` | `watch_last_write` traces the lost update to the other thread |
+| Networking: HTTP server (epoll, accept4) on e1000 serving the host (sequential, 4 concurrent, 64 KiB); replays with the link down; loopback TCP/UDP | `tests/qemu/net_gate.py` | Received frames are journaled |
+| Console input and pipes: Lua REPL typed on COM1 replays with nothing attached; 300000 bytes through a pipeline via read/poll/select; EOF, EAGAIN, timeouts, EPIPE | `tests/qemu/console_gate.py` | |
+| Preemption at any instruction without a counter: syscall-free loops, memory-only loops, `rep movsb` | `tests/qemu/preempt_gate.sh` | |
+| Signals: SIGALRM at journaled points with FPU state in the frame; SIGSEGV recovery; masks, sigsuspend, sigaltstack; unhandled faults stop the machine with gdb at the faulting line | `tests/qemu/signal_gate.sh` | |
+| Blocking: timer wakes at journaled steps; a 10 s idle adds no steps and replays without waiting | `tests/qemu/sleep_gate.sh` | |
+| Incremental keyframes: 256 MiB resident at about 24 pages per keyframe; replay without the evicted base keyframe | `tests/qemu/scale_gate.sh` | |
+| gdb: registers (x87, SSE, AVX, `fs_base`), memory, every thread, stepi/reverse-stepi, continue/reverse-continue, hardware breakpoints and watchpoints | e2e, `tests/qemu/threads_gate.sh` | |
+| MCP: handshake, 13 tools, stdio bridge | e2e, `tests/test_mcp.c` | |
+| Resume live after debugging; recording continues | e2e | |
+| Power cut and resume from the disk | `scripts/test/qemu_persistence_demo.sh` | IDE and AHCI |
+| Overhead per workload under TCG and KVM | `scripts/bench/overhead.py` | CI artifact, not a gate |
+
+</details>
+
+---
+
+## Benchmarks
+
+Measured via `scripts/bench/overhead.py` (each workload booted with `bench`,
+once with `norecord` and once recording; run times are the fastest of three
+boots). Under KVM: QEMU 10.2, `-enable-kvm -cpu host`, GitHub-hosted runner
+(Intel Xeon 6973P-C, no PMU). Under TCG: QEMU 8.2, `-m 512M`, 2.1 GHz Xeon
+development host.
+
+| Workload | Baseline run | Recorded (KVM) | Recorded (TCG) | Rewind (KVM / TCG) | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| hello world (musl) | 3.2 ms / 5.8 ms | 1.04x | 2.61x | 0.0 / 0.7 ms | TCG cost is mostly the first keyframe |
+| Lua 5.4 gate script | 41.2 ms / 207 ms | 1.08x | 1.20x | 0.1 / 1.1 ms | |
+| SQLite: 20000 rows, index, queries | 71.6 ms / 589 ms | 1.06x | 1.13x | 0.1 / 1.3 ms | |
+| 2 pthreads, 300000 racy increments | 43.3 ms / 21.0 ms | 1.20x | 1.46x | 0.1 / 1.2 ms | Replay 74x / 136x the recorded run |
+| Compute-bound sieve (no syscalls) | 56.7 ms / 128 ms | 1.04x | 1.19x | 0.1 / 2.3 ms | Replay 1182x / 289x the recorded run |
+| 100000 malloc/free | 141 ms / 746 ms | 1.33x | 1.57x | 0.4 / 1.6 ms | Dirties ~40 MiB/s of pages under TCG |
+
+Recording costs 1.04–1.33x under KVM and 1.1–1.6x for real programs under TCG;
+rewinding takes milliseconds. Replaying a **preempted hot loop** is the expensive
+case: without a branch counter, replay traps on the preemption point's
+instruction every iteration (a VM exit per check under KVM).
+
+Full methodology, verify/replay/reverse-stepi columns, and keyframes at scale:
+[`docs/benchmarks.md`](docs/benchmarks.md).
+
+---
+
+## Limits & Non-Goals
+
+* **One CPU:** replay is deterministic only for a single CPU. SMP-safe replay is
+  on the roadmap.
+* **Slow replay of preempted hot loops:** with no branch counter yet (#245), a
+  preempted loop with no system calls replays at one or two traps per iteration,
+  100–300x the recorded run under TCG.
+* **Journaled inputs are a fixed set:** preemption, clock, entropy, console bytes
+  on COM1, and received network frames. `rdrand`, `rdseed`, and `rdpid` cannot be
+  trapped; they are hidden from `cpuid`, and a program that runs them anyway
+  diverges (`verify` names the instruction, #241).
+* **Recorded history is read-only** from the debuggers; you cannot edit the past
+  and fork a new timeline.
+* **Platforms:** only QEMU TCG and KVM are tested. No real machine has been
+  booted; the console and debug channels need COM ports, and the only disks are
+  IDE and AHCI (no NVMe).
+* **Non-goal: a general-purpose OS.** Laplace's kernel exists to be recorded. The
+  general-purpose scaffold of its earlier life as IKOS (GUI, USB, audio, daemons)
+  never compiled into the bootable kernel and was removed (#233); everything in
+  the tree is built or tested.
+
+<details>
+<summary>Detailed Linux ABI, network, and platform caveats</summary>
+
+- **Linux interface:** startup, TLS, stdio to the console, the clocks,
+  `getrandom`; memory (`brk`, `mmap`, `munmap`, `mprotect`, `mremap`, `madvise`,
+  pages mapped on first touch, #239); files (#247) in a filesystem inside the
+  machine seeded from a read-only cpio image (`rootfs/`, passed with `-initrd`)
+  and checkpointed with it: `openat`, `read`/`write` and their `p`/`v` forms,
+  `lseek`, `stat`/`statx`, `getdents64`, `mkdir`, `unlink`, `rename`, links,
+  `ftruncate`, `fcntl`, `dup`, `getcwd`/`chdir`, private and shared file `mmap`,
+  `memfd_create`, `eventfd`, `/dev/null`, `/dev/zero`, `/dev/urandom`; processes
+  (#248): `fork`, `vfork`, `execve`/`execveat` (scripts included), `wait4`,
+  `waitid`, `kill`, `ptrace`, zombies and orphans; threads (#251): `clone` for
+  pthreads, `futex`, `gettid`, `tgkill`; signals (#250); console input, a tty,
+  pipes, `poll`, `select` (#249; ppoll's and pselect6's signal masks are not
+  applied); sockets (#253): `socket`, `bind`, `listen`, `accept4`, `connect`,
+  `send`/`recv` and their `to`/`from`/`msg` forms, `shutdown`,
+  `get`/`setsockopt`, `getsockname`/`getpeername`, `epoll`. Unimplemented calls
+  return ENOSYS and are logged once.
+- **Address layout:** programs load at random addresses as on Linux, recorded as
+  part of the session; `noaslr` (or `personality(ADDR_NO_RANDOMIZE)`) fixes them.
+  A vDSO like Linux 6.1's is provided; its clocks are journaled system calls.
+- **Network stack (#253):** IPv4 only (10.0.2.15 on QEMU's user-mode network), no
+  fragments, in-order TCP with no retransmission timer (the virtual link does not
+  lose frames), no TIME_WAIT, AF_INET only (no AF_UNIX, so no `socketpair`).
+  `EPOLLET` reports a file again once it was not ready in between, not for every
+  new arrival.
+- **`ptrace`:** no debug registers (they read as 0), no `PTRACE_LISTEN` or
+  `PTRACE_SYSEMU`. `SIGSTOP` stops only a traced process. `/proc` and `/sys`
+  have what programs commonly read, not everything (`kernel/core/procfs.c`).
   `clone` with `CLONE_VM|CLONE_VFORK` (`posix_spawn`, Go) gives the child a copy
   of memory, not the parent's.
-- Keyframes are incremental (#244): each writes only the pages dirtied since
-  the previous one into a reference-counted page pool on the disk, so memory
-  is limited by the pool (the disk's size, or `pool=` for the RAM disk).
-- x87, SSE, and AVX state is saved and verified (#237); AVX-512 is not enabled
-  in XCR0, so programs see no AVX-512.
-- Workloads are Laplace's own programs (`user/laplace/`, `int 0x80`) and
-  unmodified Linux programs (the Linux `syscall` ABI, #238): static ones
-  (`musl-gcc -static` or `-static-pie`), embedded in the kernel
-  (`user/linux/`) or passed as Multiboot modules (`-initrd`, #240), and
-  dynamically linked ones (#254) whose loader and libraries are in the seed
-  image: musl's, and a distribution's glibc programs. The
-  Linux interface so far covers startup, TLS, stdio to the console, the clocks,
-  `getrandom`, memory (`brk`, `mmap`, `munmap`, `mprotect`, `mremap`,
-  `madvise`, with pages mapped on first touch, #239), and files (#247): a
-  filesystem inside the machine, seeded from a read-only cpio image
-  (`rootfs/`, passed with `-initrd`) and checkpointed with it, with `openat`,
-  `read`/`write` and their `p`/`v` forms, `lseek`, `stat` and `statx`,
-  `getdents64`, `mkdir`, `unlink`, `rename`, links, `ftruncate`, `fcntl`,
-  `dup`, `getcwd`/`chdir`, private and shared file `mmap`, `memfd_create`,
-  `eventfd`, and `/dev/null`, `/dev/zero`, `/dev/urandom`; processes (#248):
-  `fork`, `vfork`, `execve` and `execveat` (of any file, scripts included),
-  `wait4`, `waitid`, `kill`, `ptrace`, zombies and orphans; threads (#251): `clone` for pthreads,
-  `futex`, `gettid`, `tgkill`; signals (#250); and console input, a tty,
-  pipes, `poll`, and `select` (#249; ppoll's and pselect6's signal masks are
-  not applied). Unimplemented calls return ENOSYS and are logged once.
-  Sockets (#253): `socket`, `bind`, `listen`, `accept4`, `connect`,
-  `send`/`recv` and their `to`/`from`/`msg` forms, `shutdown`,
-  `get`/`setsockopt`, `getsockname`/`getpeername`, and `epoll`. Programs
-  load at random addresses, as on Linux, which are part of the recording;
-  `noaslr` on the kernel's command line loads them at the same ones every time.
-  They get a vDSO like Linux's, whose clocks are journaled system calls.
-- Recorded history is read-only from the debuggers.
-- Platforms: QEMU TCG and KVM are tested. No real machine has been booted
-  yet; the console and debug channels need COM ports, and the only disks are
-  IDE and AHCI (no NVMe). See [`docs/architecture/hardware.md`](docs/architecture/hardware.md).
+- **Detectability:** a program looking for a debugger or recorder finds neither
+  by timing, `ptrace`, or `/proc`, and `uname` and `cpuid` name no hypervisor. It
+  can still notice: under TCG `cpuid` runs natively (no CPUID faulting) and says
+  what QEMU's `-cpu` says. `make run`, `tools/laplace-run`, and
+  `tools/qemu-tcg-max` present an ordinary AMD CPU; a plain `qemu-system-x86_64`
+  does not, and the kernel warns at boot. Short loop-free code is timed by a
+  model, so cache-timing code sees every load hit; a program reading the counter
+  65536 times in a row sees it jump by milliseconds every 4096 reads, as if
+  preempted.
+- **Memory:** keyframes are incremental (#244), limited by the page pool (the
+  disk's size, or `pool=` for the RAM disk).
+- **Vector state:** x87, SSE, and AVX are saved and verified (#237); AVX-512 is
+  not enabled in XCR0.
+- **Guest CPU:** release Linux programs are built for x86-64-v3, so under KVM or
+  on hardware they need a Haswell-or-later CPU
+  ([details](docs/architecture/hardware.md#which-cpu-the-guest-needs)).
 
-## The machine
+</details>
 
-The system being recorded is Laplace's own small kernel (`kernel/core/`): a
-Multiboot entry into long mode, a higher-half kernel with a direct map of all
-RAM, per-process 4-level page tables over the whole lower half, ring-3
-processes loaded from embedded ELF images, Laplace (`int 0x80`) and Linux
-(`syscall`) system calls, and a round-robin scheduler. The kernel runs with interrupts disabled, so a kernel entry is an atomic, deterministic step; a process that waits (`nanosleep`, and later children, futexes, input) blocks, and when nothing can run the kernel idles with `hlt` (#246); the whole
-time-travel stack (`kernel/*.c`, host-tested under `tests/`) sits on top of it.
-
-The project was formerly named IKOS. The general-purpose OS scaffold of that
-era (GUI, USB, audio, daemons, a multi-stage boot sector, an earlier network
-stack and VFS) never compiled into the bootable kernel and was removed (#233);
-everything in the tree is built or tested.
-
-## Getting started
-
-```bash
-# Ubuntu/Debian
-sudo apt-get install -y gcc make nasm musl-tools qemu-system-x86 gdb python3
-# for make iso: grub-pc-bin xorriso mtools
-
-git clone https://github.com/Ikey168/Laplace.git && cd Laplace
-make            # build/laplace.elf and build/user/*.elf
-make selftest   # boots, records the heisenbug, verifies the replay, exits
-make run        # boot it for real and attach gdb / MCP
-```
-
-Kernel command line (`make run APPEND="..."`):
-
-| Option | Meaning |
-|--------|---------|
-| `run=a,b,c` | programs to start on a cold boot, each with arguments: an embedded name (`heisenbug`, `noise`, `counter`, `hello`, `musl_hello`, ...) or the path of a module passed with `-initrd`, e.g. `run="/args.elf one two",noise` (default `heisenbug,noise,noise`) |
-| `root=PATH` | the filesystem's seed image: a cpio module (default: the first cpio module; `make run` passes `rootfs/`) |
-| `env="A=1 B=2"` | the environment of every Linux program |
-| `interval=N` | keyframe cadence in timer ticks (1 ms each; default 100) |
-| `keyframes=N` | retained keyframes, the rewind horizon (default 16) |
-| `fresh` | ignore a recording on the disk and cold-boot |
-| `stop_after=N` | stop for the debugger after N keyframes |
-| `dirty=N` | also take a keyframe once an epoch dirties N pages (default 8192) |
-| `pool=N` | without an IDE or AHCI disk: the RAM disk's page pool in MiB (default 64) |
-| `bench` / `bench=run` | after the run, print its cost and the verify, replay, rewind, and reverse-stepi times (`bench=run`: the cost only); see [`docs/benchmarks.md`](docs/benchmarks.md) |
-| `norecord` | run without recording (the benchmarks' baseline): nothing can be replayed |
-| `sabotage=clock` / `sabotage=entropy` | test hook: every replayed clock read one tick late, or one bit of every replayed random payload flipped; `selftest` must report divergence |
-
-| Target | Description |
-|--------|-------------|
-| `make` | kernel and user programs |
-| `make run` | boot in QEMU with gdb and MCP ports and a disk |
-| `make selftest` | in-kernel verification, exits QEMU with the result |
-| `make test` | `selftest` plus the in-QEMU end-to-end gates |
-| `make iso` | GRUB rescue ISO for BIOS machines |
+---
 
 ## Testing
 
-CI (`.github/workflows/laplace.yml`) builds the kernel with `-Werror`, runs the
-host unit tests of every time-travel and persistence module, runs the host
-harnesses (`scripts/test/{persistence,timetravel,scrub,mcp_heisenbug,timetravel_live}_demo.sh`,
-which exercise the modules outside the kernel), then boots the kernel in QEMU
-for `make selftest`, every gate under `tests/qemu/`, the power-cut demos (IDE
-and AHCI), and `make iso`; under KVM it reruns the self-test, the preemption
-gate, and the e2e gate. Pushes to main also measure the overhead table
-(`scripts/bench/overhead.py`).
-
-## Project structure
-
+```bash
+make selftest                         # in-kernel: record, verify every epoch, catch a perturbed replay
+make test                             # selftest + every booted gate under tests/qemu/ + power-cut demos
+python3 tests/qemu/timetravel_e2e.py  # boot, record, debug backward over MCP and gdb
+bash scripts/test/qemu_persistence_demo.sh   # pull the power, boot, resume
 ```
+
+CI builds the kernel with `-Werror`, compiles and runs the host unit tests of
+every time-travel and persistence module (`tests/test_*.c`), runs the headless
+host harnesses (`scripts/test/*_demo.sh`), then boots QEMU for `make selftest`,
+every gate under `tests/qemu/` (each including sabotage runs that must be
+caught), the IDE and AHCI power-cut demos, and `make iso`. Under KVM it reruns
+the self-test, preemption, and e2e gates. Pushes to main also produce the
+overhead table.
+
+---
+
+## Project Structure
+
+```text
 Laplace/
-  kernel/core/        the bootable kernel: boot.asm, isr.asm, cpu, mm, proc,
-                      machine (steps, scheduling, traps), timetravel (record,
-                      restore, replay, navigation), monitor, gdb_target, main
-  kernel/*.c          the time-travel and persistence modules (checkpoint,
-                      snapshot/keyframe/journal stores, record wrappers, replay,
-                      divergence, rewind/reverse/revbreak, gdbstub, mcp, memfs,
-                      page store, kernel-state format), host-tested
-  include/            headers (include/core/ for the kernel core)
-  user/laplace/       the recorded programs: heisenbug, noise, counter, hello
-  user/linux/         unmodified Linux programs built with musl (probes, threads,
-                      pipelines, an HTTP server, benchmarks)
-  rootfs/             the machine filesystem's seed image (packed to build/rootfs.cpio)
-  tests/              host unit tests; tests/qemu/ the booted end-to-end gates
-  tools/              laplace-mcp (MCP stdio bridge), record-cast, mkcpio
-  scripts/test/       host harnesses and the QEMU power-cut demo
-  scripts/build/      third-party programs for the gates (Lua, SQLite, the
-                      dynamically linked programs)
-  scripts/bench/      the overhead table
-  docs/               architecture and how-tos
+├── kernel/core/      # the bootable kernel: boot, ISRs, mm, proc, scheduling and traps,
+│                     #   timetravel (record/restore/replay/navigation), monitor, gdb target
+├── kernel/*.c        # host-tested time-travel and persistence modules: checkpoint, keyframe
+│                     #   and journal stores, replay, divergence, rewind/reverse/revbreak,
+│                     #   gdbstub, MCP, memfs, page store, kernel-state format
+├── include/          # headers (include/core/ for the kernel core)
+├── user/laplace/     # Laplace-native recorded programs: heisenbug, noise, counter, hello
+├── user/linux/       # unmodified Linux programs built with musl (probes, threads, HTTP, benchmarks)
+├── rootfs/           # the machine filesystem's seed image (packed to build/rootfs.cpio)
+├── tests/            # host unit tests; tests/qemu/ booted end-to-end gates; tests/release/
+├── tools/            # laplace-run, laplace-mcp (MCP stdio bridge), qemu-tcg-max, record-cast, mkcpio
+├── scripts/          # test/ harnesses and demos, build/ third-party gate programs, bench/ overhead
+└── docs/             # architecture notes, how-tos, benchmarks, media
 ```
+
+---
 
 ## Roadmap
 
-The plan for running real programs (unmodified static Linux binaries, threads
-included) is tracked in #235. Its main steps:
+Running real programs unmodified is tracked in #235.
 
-- A branch counter, where the boot-time probe finds an exact one, to skip
-  most of the breakpoint hits a replay of a preempted hot loop takes (#245);
-  a bare-metal machine, NVMe, and a debug channel without COM ports (#236)
-- SMP-safe deterministic replay
+* [ ] **Branch counter** (#245) — where the boot-time probe finds an exact one,
+  skip most breakpoint hits when replaying a preempted hot loop, removing the
+  100–1000x replay penalty.
+* [ ] **Bare metal** (#236) — boot a physical machine, add NVMe and a debug
+  channel that does not need COM ports.
+* [ ] **SMP-safe deterministic replay** — record and replay more than one CPU.
 
-## Documentation
+Changes per version: [`CHANGELOG.md`](CHANGELOG.md).
 
-Full index: [`docs/README.md`](docs/README.md).
+---
 
-- [Time-travel debugging: design, module map, limits](docs/architecture/time-travel.md)
-- [Platforms: TCG, KVM, PMU detection, the AHCI disk, bare metal](docs/architecture/hardware.md)
-- [Overhead: recording, keyframes, replay, rewind](docs/benchmarks.md)
-- [Reverse debugging with gdb](docs/testing/reverse-debugging.md)
-- [Driving time travel from MCP](docs/testing/mcp-server.md)
-- [Orthogonal persistence](docs/architecture/orthogonal-persistence.md) and
-  [persistence v2](docs/architecture/orthogonal-persistence-v2.md)
+## Documentation, References & License
 
-## License
-
-This project is licensed under the **MIT License**. See the [LICENSE](LICENSE) file for
-the full text.
-
-## Acknowledgments
-
-- **Namesake**: Pierre-Simon Laplace, whose demon saw the past as clearly as the
-  present given the state of the world and the forces acting on it
-- **Contributors**: thanks to everyone who has contributed to Laplace
-- **Community**: thanks to the open-source OS development community
-- **Tools**: built with GCC, NASM, QEMU, and Git
-- **Inspiration**: the orthogonal-persistence lineage of KeyKOS, EROS, Phantom OS, and
-  IBM i's single-level store
-
-For questions, suggestions, or support, please open an issue or start a discussion.
+* **Docs:** [`docs/README.md`](docs/README.md) — design notes for
+  [time travel](docs/architecture/time-travel.md),
+  [orthogonal persistence](docs/architecture/orthogonal-persistence.md),
+  [platforms](docs/architecture/hardware.md), [benchmarks](docs/benchmarks.md),
+  and how-tos for [gdb](docs/testing/reverse-debugging.md) and
+  [MCP](docs/testing/mcp-server.md).
+* **References / Lineage:** Laplace's demon (the namesake: a known state plus the
+  forces acting on it determines every moment); record/replay debugging as in rr
+  and QEMU/Simics; the orthogonal-persistence lineage of KeyKOS, EROS, Phantom OS,
+  and IBM i's single-level store. Built with GCC, NASM, and QEMU.
+* **License:** Licensed under the [MIT License](LICENSE).
