@@ -918,6 +918,8 @@ void files_region_name(process_t* p, const vm_region_t* r, char* out, uint64_t* 
         append(out, 0, "[heap]");
     } else if (r->type == VMM_REGION_STACK) {
         append(out, 0, "[stack]");
+    } else if (str_eq(r->name, "vdso") || str_eq(r->name, "vvar")) {
+        append(out, append(out, append(out, 0, "["), r->name), "]");
     } else if (str_eq(r->name, "text")) {
         *ino = p->exe_ino ? p->exe_ino : 1;
         for (vm_region_t* q = p->address_space->regions; q; q = q->next) {

@@ -16,6 +16,7 @@
  *   the dynamic loader        just above the mmap area
  *   mmap                      top-down (from LP_MMAP_TOP)
  *   stack                     8 MiB, grown on demand (below LP_LINUX_STACK_TOP)
+ *   [vvar] and [vdso]         above the stack (user/vdso/vdso.c)
  *
  * Before any change to a space's regions or pages while recording, a pending
  * keyframe writeback is finished (tt_before_mapping_change): the keyframe must

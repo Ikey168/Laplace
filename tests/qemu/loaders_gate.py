@@ -22,12 +22,12 @@ import antidebug_gate as ad
 import targets_gate as tg
 from targets_gate import ROOT, check, field
 
-CHECKS = 35
+CHECKS = 38
 
 
 def gate_run(name, accel, interval, run="musl_loaders", seed=None):
     out = ad.boot(f"run={run} interval={interval} keyframes=64", accel, seed)
-    lines = re.findall(r"(?m)^(?:exec|memfd|shared|ptrace|traps|addresses|machine): .*: (?:yes|NO)$", out)
+    lines = re.findall(r"(?m)^(?:exec|memfd|shared|ptrace|traps|addresses|vdso|machine): .*: (?:yes|NO)$", out)
     bad = [l for l in lines if l.endswith("NO")]
     for l in bad:
         print(f"  [{name}] {l}")

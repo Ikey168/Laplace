@@ -80,7 +80,7 @@ calls; FS/GS base (TLS) is per process, loaded on switch, kept in keyframes,
 and checksummed. Times are a journaled TSC read converted through a clock base
 (TSC frequency, wall clock at boot) that is part of every keyframe's kernel
 state; resuming after a power cut re-anchors it to the new boot's TSC and takes
-a keyframe at once. There is no vDSO, so libc reads the time through a system
+a keyframe at once. The vDSO (`user/vdso/vdso.c`) reads the time through a system
 call.
 
 **Process memory** (#239, `kernel/core/vm.c`). An address space is a sorted

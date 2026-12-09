@@ -334,6 +334,21 @@ void cpu_cpuid_init(void) {
                        cpu_wrmsr_safe(MSR_MISC_FEATURES_ENABLES, 1);
 }
 
+const char* cpu_cpuid_tells(void) {
+    static char brand[49];
+    uint32_t r[4];
+    if (g_cpuid.faulting) return 0;
+    for (uint32_t i = 0; i < 3; i++) {
+        cpu_cpuid(0x80000002 + i, 0, r);
+        for (uint32_t k = 0; k < 16; k++) brand[16 * i + k] = (char)(r[k / 4] >> (8 * (k % 4)));
+    }
+    for (const char* b = brand; *b; b++) {
+        if (b[0] == 'Q' && b[1] == 'E' && b[2] == 'M' && b[3] == 'U') return brand;
+    }
+    cpu_cpuid(1, 0, r);
+    return r[2] >> 31 ? "a hypervisor" : 0;
+}
+
 bool cpu_cpuid_faulting(void) { return g_cpuid.faulting != 0; }
 const cpuid_table_t* cpu_cpuid_table(void) { return &g_cpuid; }
 

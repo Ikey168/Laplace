@@ -571,6 +571,12 @@ void laplace_main(uint32_t mb_magic, uint32_t mb_info) {
             cpu_cpuid_faulting() ? "answered from the recorded table (CPUID faulting)"
                                  : "native (no CPUID faulting on this CPU)");
 
+    const char* tells = cpu_cpuid_tells();
+    if (tells) {
+        kprintf("boot: WARNING: programs can see that this machine is virtual: cpuid says \"%s\".\n"
+                "boot:          For ones that look, start it with KVM, tools/laplace-run, or tools/qemu-tcg-max.\n", tells);
+    }
+
     ktime_init();
     kentropy_init();
     g_rdrand = cpu_has_rdrand();

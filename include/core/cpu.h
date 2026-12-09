@@ -132,6 +132,8 @@ bool cpu_wrmsr_safe(uint32_t msr, uint64_t value);
 void cpu_probe_int1(void);
 bool cpu_int1_stays(void);
 bool cpu_int1_undefined(void);
+/* User CPUID runs natively and gives a virtual machine away: what it says, or 0. */
+const char* cpu_cpuid_tells(void);
 /* RF in the flags an IRET loads keeps an execution breakpoint from hitting for
  * one instruction. QEMU 8's TCG keeps it for longer, and a breakpoint in a loop
  * then misses (10's does not). Probed, not told by the hypervisor's name, which can be hidden. */

@@ -49,6 +49,8 @@ extern const uint8_t user_image_musl_wiped[], user_image_musl_wiped_end[];
 extern const uint8_t user_image_musl_antidebug[], user_image_musl_antidebug_end[];
 extern const uint8_t user_image_musl_loaders[], user_image_musl_loaders_end[];
 
+extern const uint8_t user_image_vdso[], user_image_vdso_end[];
+
 static const lp_image_t g_images[] = {
     { "heisenbug", user_image_heisenbug, user_image_heisenbug_end, false, 0 },
     { "noise",     user_image_noise,     user_image_noise_end, false, 0 },
@@ -336,6 +338,7 @@ static bool map_zeroed(vm_space_t* s, uint64_t va, uint32_t pte_flags) {
 #define AT_RANDOM   25
 #define AT_HWCAP2   26
 #define AT_EXECFN   31
+#define AT_SYSINFO_EHDR 33
 
 typedef struct {
     vm_space_t* s;
@@ -352,8 +355,7 @@ static uint64_t push_bytes(ustack_t* u, const void* data, uint64_t len) {
 static void push_u64(ustack_t* u, uint64_t v) { push_bytes(u, &v, 8); }
 
 /* argc = 1 (the program's name), no environment, and the auxiliary vector a
- * static Linux binary's startup code reads. No AT_SYSINFO_EHDR: without a
- * vDSO, libc reads the time through a (journaled) system call. AT_RANDOM's
+ * static Linux binary's startup code reads. AT_RANDOM's
  * bytes come from the entropy source; they are in the first keyframe. */
 typedef struct {
     uint32_t           argc;
@@ -370,13 +372,12 @@ static uint64_t push_str(ustack_t* u, const char* str) {
 }
 
 /* argv, envp, and the auxiliary vector a Linux program's startup code (or its
- * dynamic loader, at `interp_base`: AT_BASE) reads. No AT_SYSINFO_EHDR:
- * without a vDSO, libc reads the time through a (journaled) system call.
+ * dynamic loader, at `interp_base`: AT_BASE) reads.
  * AT_RANDOM's bytes come from the entropy source; they are in the first
  * keyframe. `base` is the program's load bias (a PIE). */
 #define MAX_ARGS 64
 static bool linux_initial_stack(process_t* p, const elf64_ehdr_t* eh, uint64_t phdr_va,
-                                uint64_t base, uint64_t interp_base, uint64_t top, uint64_t sp_gap, const proc_args_t* a) {
+                                uint64_t base, uint64_t interp_base, uint64_t top, uint64_t sp_gap, uint64_t vdso, const proc_args_t* a) {
     ustack_t u = { p->address_space, top, true };
     uint32_t argc = a->argc < MAX_ARGS ? a->argc : MAX_ARGS;
     uint32_t envc = a->envc < MAX_ARGS ? a->envc : MAX_ARGS;
@@ -400,7 +401,7 @@ static bool linux_initial_stack(process_t* p, const elf64_ehdr_t* eh, uint64_t p
     uint32_t r[4];
     cpu_cpuid(1, 0, r);
     const uint64_t aux[][2] = {
-        { AT_PHDR, phdr_va }, { AT_PHENT, eh->phentsize }, { AT_PHNUM, eh->phnum },
+        { AT_SYSINFO_EHDR, vdso }, { AT_PHDR, phdr_va }, { AT_PHENT, eh->phentsize }, { AT_PHNUM, eh->phnum },
         { AT_PAGESZ, PAGE_SIZE }, { AT_BASE, interp_base }, { AT_FLAGS, 0 }, { AT_ENTRY, base + eh->entry },
         { AT_UID, 0 }, { AT_EUID, 0 }, { AT_GID, 0 }, { AT_EGID, 0 },
         { AT_PLATFORM, plat_ptr }, { AT_HWCAP, r[3] }, { AT_CLKTCK, 100 }, { AT_SECURE, 0 },
@@ -443,6 +444,7 @@ bool proc_aslr(void) { return g_aslr; }
 
 typedef struct {
     uint64_t pie, mmap_top, stack_top;
+    uint64_t vdso;           /* [vvar] and [vdso], above the stack */
     uint64_t brk_gap;        /* from the last segment to the heap */
     uint64_t sp_gap;         /* from the strings on the stack to what is below */
 } layout_t;
@@ -450,14 +452,15 @@ typedef struct {
 /* As much randomness as Linux on x86-64: 28 bits of pages for a PIE and for
  * mmap, 22 for the stack, and its offset in a page; 32 MiB for the heap. */
 static layout_t layout(const process_t* p) {
-    layout_t l = { PIE_BASE, LP_MMAP_TOP, LP_LINUX_STACK_TOP, 0, 0 };
+    layout_t l = { PIE_BASE, LP_MMAP_TOP, LP_LINUX_STACK_TOP, LP_LINUX_STACK_TOP + PAGE_SIZE, 0, 0 };
     uint64_t r[4];
     if (!g_aslr || proc_arch(p)->no_random || kentropy_fill(r, sizeof(r)) != ENTROPY_REC_OK) return l;
     const uint64_t stack_span = 1ULL << 34;
     l.pie += (r[0] & ((1ULL << 28) - 1)) << 12;
     l.brk_gap = (r[0] >> 32 & 0x1FFF) << 12;
-    l.stack_top = LP_USER_END - ((r[1] & ((1ULL << 22) - 1)) << 12);
+    l.stack_top = LP_USER_END - (1ULL << 20) - ((r[1] & ((1ULL << 22) - 1)) << 12);
     l.sp_gap = r[1] >> 32 & 0x1FF0;
+    l.vdso = l.stack_top + ((1 + (r[3] & 0x7F)) << 12);
     /* Below any stack, with room for the dynamic loader above it. */
     l.mmap_top = LP_USER_END - stack_span - LP_LINUX_STACK_SIZE - (64ULL << 20) - ((r[2] & ((1ULL << 28) - 1)) << 12);
     return l;
@@ -528,6 +531,27 @@ static bool map_segments(vm_space_t* s, const elf_t* e, uint64_t base, const cha
     return true;
 }
 
+#define VVAR_PAGES 4         /* Linux's clock data. Nothing here reads it: zeros */
+#define VDSO_PAGES 2
+
+static bool map_vdso(vm_space_t* s, uint64_t at, uint64_t* ehdr) {
+    uint64_t size = (uint64_t)(user_image_vdso_end - user_image_vdso);
+    if (size > VDSO_PAGES * PAGE_SIZE) panic("load: the vDSO has %lu bytes", size);
+    if (!vmm_create_region(s, at, VVAR_PAGES * PAGE_SIZE, VMM_FLAG_READ | VMM_FLAG_USER, VMM_REGION_MMAP, "vvar")) return false;
+    at += VVAR_PAGES * PAGE_SIZE;
+    *ehdr = at;
+    if (!vmm_create_region(s, at, VDSO_PAGES * PAGE_SIZE, VMM_FLAG_READ | VMM_FLAG_EXEC | VMM_FLAG_USER, VMM_REGION_CODE,
+                           "vdso")) {
+        return false;
+    }
+    for (uint64_t off = 0; off < VDSO_PAGES * PAGE_SIZE; off += PAGE_SIZE) {
+        if (!map_zeroed(s, at + off, PAGE_USER)) return false;
+        uint64_t n = off < size ? size - off : 0;
+        memcpy(P2V(vmm_get_physical_addr(s, at + off)), user_image_vdso + off, n < PAGE_SIZE ? n : PAGE_SIZE);
+    }
+    return true;
+}
+
 static bool load_elf(process_t* p, const lp_image_t* img, const proc_args_t* args) {
     static elf_t prog, ld;
     bool linux_abi = img->linux_abi;
@@ -537,7 +561,7 @@ static bool load_elf(process_t* p, const lp_image_t* img, const proc_args_t* arg
     uint64_t phdr_va = 0;
     uint64_t brk = 0;             /* the page after the highest segment */
     /* A PIE (static or not) goes where the layout says. */
-    layout_t at = { PIE_BASE, LP_MMAP_TOP, LP_LINUX_STACK_TOP, 0, 0 };
+    layout_t at = { PIE_BASE, LP_MMAP_TOP, LP_LINUX_STACK_TOP, 0, 0, 0 };
     if (linux_abi) at = layout(p);
     uint64_t base = eh->type == ET_DYN ? at.pie : 0;
     /* A dynamically linked program (#254): its loader comes from the
@@ -591,7 +615,11 @@ static bool load_elf(process_t* p, const lp_image_t* img, const proc_args_t* arg
     p->entry_point = entry;
     p->stack_start = stack_lo;
     p->stack_end = stack_top;
-    if (linux_abi) return linux_initial_stack(p, eh, phdr_va, base, interp ? at.mmap_top : 0, stack_top, at.sp_gap, args);
+    uint64_t vdso;
+    if (linux_abi) {
+        return map_vdso(s, at.vdso, &vdso) &&
+               linux_initial_stack(p, eh, phdr_va, base, interp ? at.mmap_top : 0, stack_top, at.sp_gap, vdso, args);
+    }
     return true;
 }
 
